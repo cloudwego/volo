@@ -131,14 +131,12 @@ where
                 // set has framed flag
                 cx.extensions_mut().insert(HasFramed);
                 // decode inner
-                self.inner.decode(cx, &mut buffer)
-            } else {
-                // no Framed, just forward to inner decoder
-                self.inner.decode_async(cx, reader).await
+                return self.inner.decode(cx, &mut buffer);
             }
-        } else {
-            self.inner.decode_async(cx, reader).await
         }
+        // Only unframed async decoding needs a limit carried through the context.
+        super::thrift::MessageReadLimit::restrict(cx, self.max_frame_size);
+        self.inner.decode_async(cx, reader).await
     }
 }
 
