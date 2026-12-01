@@ -718,11 +718,15 @@ type Handshake<C> = Pin<Box<dyn Future<Output = Option<TlsConn<C>>> + Send>>;
 /// as it would be if the handshake were done by the server itself. The in-flight handshakes are
 /// owned by the combinator, not by the future [`accept`](Incoming::accept) returns, so dropping
 /// that future loses nothing and the combinator stays cancel safe inside
-/// [`EitherIncoming`](super::incoming::EitherIncoming).
+/// [`EitherIncoming`](super::incoming::EitherIncoming). Once the inner listener reports its end,
+/// the handshakes already accepted still complete and are handed out before `accept` reports the
+/// end itself.
 pub struct TlsIncoming<I: Incoming> {
     inner: I,
     acceptor: TlsAcceptor,
     handshakes: FuturesUnordered<Handshake<I::Conn>>,
+    /// The inner listener reported its end; only the in-flight handshakes are left to drain.
+    inner_exhausted: bool,
 }
 
 impl<I> TlsIncoming<I>
@@ -735,6 +739,7 @@ where
             inner,
             acceptor: config.into().acceptor,
             handshakes: FuturesUnordered::new(),
+            inner_exhausted: false,
         }
     }
 }
@@ -748,6 +753,7 @@ where
             .field("inner", &self.inner)
             .field("acceptor", &self.acceptor)
             .field("in_flight_handshakes", &self.handshakes.len())
+            .field("inner_exhausted", &self.inner_exhausted)
             .finish()
     }
 }
@@ -773,7 +779,15 @@ where
 
     async fn accept(&mut self) -> io::Result<Option<Self::Conn>> {
         loop {
-            let accepted = if self.handshakes.is_empty() {
+            let accepted = if self.inner_exhausted {
+                // Nothing new can arrive: drain the handshakes still in flight.
+                match self.handshakes.next().await {
+                    Some(Some(conn)) => return Ok(Some(conn)),
+                    // A failed handshake, already logged.
+                    Some(None) => continue,
+                    None => return Ok(None),
+                }
+            } else if self.handshakes.is_empty() {
                 // Only a new connection can produce output: wait for the listener alone.
                 Some(self.inner.accept().await?)
             } else {
@@ -806,10 +820,75 @@ where
                         }
                     }));
                 }
-                // The listener is exhausted.
-                Some(None) => return Ok(None),
+                // The listener is exhausted; the handshakes it already handed over still count.
+                Some(None) => self.inner_exhausted = true,
                 None => {}
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "__tls"))]
+mod tests {
+    use std::{
+        io,
+        path::{Path, PathBuf},
+        time::Duration,
+    };
+
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::{ServerTlsConfig, TlsConnector, TlsIncoming};
+    use crate::net::{conn::Conn, incoming::Incoming};
+
+    /// A listener that hands out one accepted connection and is then exhausted.
+    #[derive(Debug)]
+    struct Once(Option<Conn>);
+
+    impl Incoming for Once {
+        type Conn = Conn;
+
+        async fn accept(&mut self) -> io::Result<Option<Conn>> {
+            Ok(self.0.take())
+        }
+    }
+
+    fn tls_data(file: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../examples/data/tls")
+            .join(file)
+    }
+
+    /// A connection accepted before the listener ends is handed out once its handshake completes;
+    /// only then does `accept` report the end.
+    #[tokio::test]
+    async fn handshakes_in_flight_survive_the_end_of_the_listener() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let config =
+            ServerTlsConfig::from_pem_file(tls_data("server.pem"), tls_data("server.key")).unwrap();
+        let mut incoming = TlsIncoming::new(Once(Some(Conn::from(server))), config);
+
+        // The client has not started its handshake: accepting waits for it instead of reporting
+        // the end of the listener. The dropped future leaves the handshake in flight.
+        let pending = tokio::time::timeout(Duration::from_millis(50), incoming.accept()).await;
+        assert!(
+            pending.is_err(),
+            "accept reported the end while a handshake was in flight"
+        );
+
+        let connector = TlsConnector::builder()
+            .add_pem_from_file(tls_data("ca.pem"))
+            .unwrap()
+            .build()
+            .unwrap();
+        let handshake =
+            tokio::spawn(async move { connector.connect("example.com", client).await.map(drop) });
+        assert!(incoming.accept().await.unwrap().is_some());
+        handshake.await.unwrap().unwrap();
+        assert!(incoming.accept().await.unwrap().is_none());
     }
 }

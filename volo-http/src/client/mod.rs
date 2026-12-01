@@ -426,14 +426,16 @@ where
     ///
     /// The predicate is checked before the initial request and before every follow-up redirect hop.
     /// Requests rejected by the initial predicate bypass redirect handling without cloning their
-    /// request head for possible replay.
+    /// request head for possible replay. It sees the request's [`Target`] over the client's
+    /// address type, so call [`make_transport`](Self::make_transport) first.
     pub fn follow_redirects_when<P>(
         self,
         max_redirects: usize,
         predicate: P,
     ) -> ClientBuilder<IL, Stack<OL, layer::FollowRedirect<P>>, C, LB, MkT>
     where
-        P: layer::RedirectPredicate,
+        MkT: MakeTransport,
+        P: layer::RedirectPredicate<MkT::Address>,
     {
         self.layer_outer_front(layer::FollowRedirect::new(max_redirects).when(predicate))
     }
@@ -957,6 +959,7 @@ where
 mod builder_tests {
     use std::net::SocketAddr;
 
+    use http::{HeaderMap, Method, Uri};
     use tokio::net::TcpListener;
     use volo::{
         discovery::DummyDiscover,
@@ -1028,6 +1031,37 @@ mod builder_tests {
             .await
             .unwrap();
         assert_eq!(by_address, "hello");
+    }
+
+    /// The redirect predicate is typed by the client's address type, so a client over a composed
+    /// transport can use `follow_redirects_when`.
+    #[tokio::test]
+    async fn redirect_predicate_over_the_composed_address_type() {
+        type Address = Either<SocketAddr, SocketAddr>;
+
+        let address = serve().await;
+        let client = Client::builder()
+            .make_transport(EitherMakeTransport::new(
+                DefaultMakeTransport::new(),
+                DefaultMakeTransport::new(),
+            ))
+            .follow_redirects_when(
+                1,
+                |_: &Target<Address>, _: &Method, _: &Uri, _: &HeaderMap| true,
+            )
+            .build()
+            .unwrap();
+
+        let body = client
+            .get("/hello")
+            .address(Target::Address(Address::Right(address)))
+            .send()
+            .await
+            .unwrap()
+            .into_string()
+            .await
+            .unwrap();
+        assert_eq!(body, "hello");
     }
 
     /// A client that only ever sets addresses needs no discovery: the module's `LbConfig` over
