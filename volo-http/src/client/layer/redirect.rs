@@ -81,8 +81,8 @@ where
 /// Only in-memory request bodies can be replayed. If a redirect would require resending a
 /// non-cloneable streaming body, the layer returns a client error.
 ///
-/// When combined with [`HttpProxy`](super::http_proxy::HttpProxy), this layer must wrap the
-/// proxy layer so every follow-up hop re-enters the proxy. Prefer
+/// When combined with `HttpProxy` (feature `http1`), this layer must wrap the proxy layer so
+/// every follow-up hop re-enters the proxy. Prefer
 /// [`ClientBuilder::follow_redirects`](crate::client::ClientBuilder::follow_redirects), which
 /// preserves this order for normally appended outer layers.
 #[derive(Clone, Copy, Debug)]
