@@ -1,7 +1,5 @@
 //! This module provides [`SseReader`] for consuming SSE streams from a server,
-//! mirroring the server-side [`Sse`] response type in `server::response::sse`.
-//!
-//! [`Sse`]: crate::server::response::sse::Sse
+//! mirroring the server-side `Sse` response type in `server::response::sse` (feature `server`).
 use std::{pin::Pin, time::Duration};
 
 use bytes::Bytes;

@@ -207,7 +207,7 @@ where
     /// as `Either<Other, SocketAddr>`; a client over another address type needs a load-balance
     /// configuration of its own: with its targets given as [`Target::Address`] and no discovery,
     /// [`mk_load_balance`](Self::mk_load_balance)`(LbConfig::new(WeightedRandomBalance::new(),
-    /// DummyDiscover::new()))` with this module's [`LbConfig`](loadbalance::LbConfig) and volo's
+    /// DummyDiscover::new()))` with this module's [`LbConfig`] and volo's
     /// [`DummyDiscover`](volo::discovery::DummyDiscover).
     pub fn make_transport<NewMkT>(
         self,
