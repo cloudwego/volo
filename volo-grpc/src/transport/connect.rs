@@ -1,6 +1,9 @@
 use std::{
+    any::Any,
     collections::HashMap,
+    hash::{DefaultHasher, Hasher},
     io,
+    net::SocketAddr,
     pin::Pin,
     sync::{Arc, Mutex, PoisonError},
     task::{Context, Poll},
@@ -105,18 +108,24 @@ impl<A> Drop for Registration<A> {
     }
 }
 
-/// The URI authority an address is pooled under: its display form when that is a valid authority
-/// (a socket address, for one), and the hex encoding of its display form otherwise.
+/// The URI authority an address is pooled under.
+///
+/// hyper keeps a pooled connection under this authority after the request that registered the
+/// address is over, so two addresses may share an authority only when they are equal: a later
+/// request to the other address would otherwise reuse a connection to the wrong peer. A socket
+/// address is its own authority, unique among socket addresses and readable in `:authority`. Any
+/// other type is hex-encoded together with its hash, because `Display` need not tell two addresses
+/// apart (`Either::Left(a)` and `Either::Right(a)` print alike) while `Hash` follows `Eq`.
 pub(crate) fn authority_of<A>(addr: &A) -> String
 where
     A: Addr,
 {
-    let display = addr.to_string();
-    if display.parse::<http::uri::Authority>().is_ok() {
-        display
-    } else {
-        hex::encode(display)
+    if let Some(socket_addr) = (addr as &dyn Any).downcast_ref::<SocketAddr>() {
+        return socket_addr.to_string();
     }
+    let mut hasher = DefaultHasher::new();
+    addr.hash(&mut hasher);
+    format!("{}-{:016x}", hex::encode(addr.to_string()), hasher.finish())
 }
 
 /// hyper's connector: dials the registered address behind the request URI with a
@@ -292,6 +301,8 @@ impl<C> Connection for ConnectionWrapper<C> {
 mod tests {
     use std::{fmt, net::SocketAddr};
 
+    use volo::net::Either;
+
     use super::*;
 
     /// An address whose display form is not a URI authority, as a Unix socket path is.
@@ -313,10 +324,24 @@ mod tests {
     }
 
     #[test]
-    fn other_addresses_are_hex_encoded() {
+    fn other_addresses_are_hex_encoded_with_their_hash() {
         let authority = authority_of(&PathAddr("/tmp/rpc.sock"));
-        assert_eq!(authority, "2f746d702f7270632e736f636b");
+        let (display, hash) = authority.split_once('-').unwrap();
+        assert_eq!(display, "2f746d702f7270632e736f636b");
+        assert_eq!(hash.len(), 16);
         assert!(authority.parse::<http::uri::Authority>().is_ok());
+        assert_eq!(authority, authority_of(&PathAddr("/tmp/rpc.sock")));
+    }
+
+    /// Two addresses that print alike must not share an authority, or hyper would hand a pooled
+    /// connection to the wrong peer once the first request is over.
+    #[test]
+    fn addresses_that_display_alike_get_distinct_authorities() {
+        let sa: SocketAddr = "127.0.0.1:8000".parse().unwrap();
+        let left = authority_of(&Either::<SocketAddr, SocketAddr>::Left(sa));
+        let right = authority_of(&Either::<SocketAddr, SocketAddr>::Right(sa));
+        assert_ne!(left, right);
+        assert_ne!(left, sa.to_string());
     }
 
     #[test]
@@ -335,9 +360,14 @@ mod tests {
         assert_eq!(registry.lookup("127.0.0.1:8000"), None);
     }
 
-    /// Two addresses that are not equal but print the same.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    /// Two addresses that are not equal but print and hash the same, which `Addr` allows: the
+    /// registry is the last guard against pooling them together.
+    #[derive(Clone, Debug, PartialEq, Eq)]
     struct SameDisplay(u8);
+
+    impl std::hash::Hash for SameDisplay {
+        fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
+    }
 
     impl fmt::Display for SameDisplay {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
