@@ -205,9 +205,10 @@ where
     /// selection) is re-typed for the new transport's address type, a configuration set by hand
     /// is not. DNS resolution fits an address type a resolved socket address converts into, such
     /// as `Either<Other, SocketAddr>`; a client over another address type needs a load-balance
-    /// configuration of its own, for example
-    /// [`mk_load_balance`](Self::mk_load_balance)`(volo::loadbalance::DefaultLbConfig::new())`
-    /// with its targets given as [`Target::Address`].
+    /// configuration of its own: with its targets given as [`Target::Address`] and no discovery,
+    /// [`mk_load_balance`](Self::mk_load_balance)`(LbConfig::new(WeightedRandomBalance::new(),
+    /// DummyDiscover::new()))` with this module's [`LbConfig`](loadbalance::LbConfig) and volo's
+    /// [`DummyDiscover`](volo::discovery::DummyDiscover).
     pub fn make_transport<NewMkT>(
         self,
         make_transport: NewMkT,
@@ -950,4 +951,107 @@ where
     U::Error: Into<BoxError>,
 {
     CLIENT.get(uri).send().await
+}
+
+#[cfg(all(test, feature = "server", feature = "http1"))]
+mod builder_tests {
+    use std::net::SocketAddr;
+
+    use tokio::net::TcpListener;
+    use volo::{
+        discovery::DummyDiscover,
+        loadbalance::random::WeightedRandomBalance,
+        net::{
+            DefaultIncoming, Either,
+            dial::{DefaultMakeTransport, EitherMakeTransport},
+        },
+    };
+
+    use super::{Client, Target, loadbalance::LbConfig};
+    use crate::{
+        body::BodyConversion,
+        server::{
+            Server,
+            route::{Router, get},
+        },
+    };
+
+    async fn hello() -> &'static str {
+        "hello"
+    }
+
+    /// Serves `/hello` on an ephemeral TCP port; the task ends with the test runtime.
+    async fn serve() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            Server::new(Router::new().route("/hello", get(hello)))
+                .run(DefaultIncoming::from(listener))
+                .await
+                .unwrap();
+        });
+        address
+    }
+
+    /// A client over a composed transport reaches a TCP server through a URL, whose socket
+    /// address converts into the composed address type, and through a bare `Target::Address`.
+    #[tokio::test]
+    async fn composed_transport_reaches_a_tcp_server() {
+        let address = serve().await;
+        let client = Client::builder()
+            .make_transport(EitherMakeTransport::new(
+                DefaultMakeTransport::new(),
+                DefaultMakeTransport::new(),
+            ))
+            .build()
+            .unwrap();
+
+        let by_url = client
+            .get(format!("http://{address}/hello"))
+            .send()
+            .await
+            .unwrap()
+            .into_string()
+            .await
+            .unwrap();
+        assert_eq!(by_url, "hello");
+
+        let by_address = client
+            .get("/hello")
+            .address(Target::Address(Either::<SocketAddr, SocketAddr>::Right(
+                address,
+            )))
+            .send()
+            .await
+            .unwrap()
+            .into_string()
+            .await
+            .unwrap();
+        assert_eq!(by_address, "hello");
+    }
+
+    /// A client that only ever sets addresses needs no discovery: the module's `LbConfig` over
+    /// `DummyDiscover`, as the `make_transport` docs describe.
+    #[tokio::test]
+    async fn fixed_addresses_without_discovery() {
+        let address = serve().await;
+        let client = Client::builder()
+            .mk_load_balance(LbConfig::new(
+                WeightedRandomBalance::<(), SocketAddr>::new(),
+                DummyDiscover::<SocketAddr>::new(),
+            ))
+            .build()
+            .unwrap();
+
+        let body = client
+            .get("/hello")
+            .address(address)
+            .send()
+            .await
+            .unwrap()
+            .into_string()
+            .await
+            .unwrap();
+        assert_eq!(body, "hello");
+    }
 }

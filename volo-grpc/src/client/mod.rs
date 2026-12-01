@@ -114,9 +114,10 @@ where
     ///
     /// DNS resolution only fits an address type a resolved socket address converts into, such as
     /// `Either<Other, SocketAddr>`. A client over another address type needs a load-balance
-    /// configuration of its own, for example
-    /// [`mk_load_balance`](Self::mk_load_balance)`(volo::loadbalance::DefaultLbConfig::new())`
-    /// with a fixed [`address`](Self::address).
+    /// configuration of its own: with a fixed [`address`](Self::address) and no discovery,
+    /// [`mk_load_balance`](Self::mk_load_balance)`(LbConfig::new(WeightedRandomBalance::new(),
+    /// DummyDiscover::new()))` with this crate's [`LbConfig`]
+    /// and volo's [`DummyDiscover`](volo::discovery::DummyDiscover).
     #[allow(clippy::type_complexity)]
     pub fn make_transport<NewMkT>(
         self,

@@ -716,6 +716,51 @@ mod extract_tests {
         assert_handler(result_cx_req);
     }
 
+    /// The context extractors serve a server over any address type, not only `SocketAddr`.
+    #[tokio::test]
+    async fn context_extractors_over_another_address_type() {
+        use http::{Method, Uri, header::HOST};
+
+        use super::FullUri;
+        use crate::server::utils::client_ip::ClientIp;
+
+        let mut cx = ServerContext::new(String::from("peer-1"));
+        let (mut parts, _) = http::Request::builder()
+            .method(Method::POST)
+            .uri("/path?x=1")
+            .header(HOST, "example.com")
+            .body(())
+            .unwrap()
+            .into_parts();
+
+        assert_eq!(
+            Uri::from_context(&mut cx, &mut parts).await.unwrap(),
+            "/path?x=1"
+        );
+        assert_eq!(
+            Method::from_context(&mut cx, &mut parts).await.unwrap(),
+            Method::POST
+        );
+        let full = FullUri::from_context(&mut cx, &mut parts).await.unwrap();
+        assert_eq!(full.to_string(), "http://example.com/path?x=1");
+        assert_eq!(
+            ClientIp::from_context(&mut cx, &mut parts).await.unwrap(),
+            ClientIp(None)
+        );
+        assert!(
+            Option::<Method>::from_context(&mut cx, &mut parts)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            Result::<Method, Infallible>::from_context(&mut cx, &mut parts)
+                .await
+                .unwrap()
+                .is_ok()
+        );
+    }
+
     #[cfg(any(feature = "form", feature = "json"))]
     fn simple_req(content_type: &'static str, body: &'static str) -> crate::request::Request {
         let mut req = crate::request::Request::new(Body::from(body));

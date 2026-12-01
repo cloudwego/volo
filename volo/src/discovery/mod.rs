@@ -299,7 +299,9 @@ impl From<Infallible> for LoadBalanceError {
 mod tests {
     use std::sync::Arc;
 
-    use super::{Discover, Instance, StaticDiscover, WeightedStaticDiscover};
+    use super::{
+        Discover, DummyDiscover, Instance, StaticDiscover, WeightedStaticDiscover, diff_address,
+    };
     use crate::context::Endpoint;
 
     #[test]
@@ -352,5 +354,57 @@ mod tests {
             }),
         ];
         assert_eq!(resp, expected);
+    }
+
+    #[test]
+    fn diff_address_reports_added_and_removed_instances() {
+        fn instance(address: &str) -> Arc<Instance> {
+            Arc::new(Instance {
+                address: address.parse().unwrap(),
+                weight: 1,
+                tags: Default::default(),
+            })
+        }
+        let a = instance("127.0.0.1:8000");
+        let b = instance("127.0.0.1:8001");
+        let c = instance("127.0.0.1:8002");
+
+        let (change, changed) = diff_address(
+            "svc",
+            vec![a.clone(), b.clone()],
+            vec![b.clone(), c.clone()],
+        );
+        assert!(changed);
+        assert_eq!(change.key, "svc");
+        assert_eq!(change.all, vec![b.clone(), c.clone()]);
+        assert_eq!(change.added, vec![c]);
+        assert_eq!(change.removed, vec![a]);
+        assert!(change.updated.is_empty());
+
+        let (_, changed) = diff_address("svc", vec![b.clone()], vec![b]);
+        assert!(!changed);
+    }
+
+    /// The discover of a client given none yields no instance, for any address type.
+    #[test]
+    fn dummy_discover_yields_nothing_for_any_address_type() {
+        let discover = DummyDiscover::<String>::default();
+        let endpoint = Endpoint::<String>::new("svc".into());
+        let resp = futures::executor::block_on(discover.discover(&endpoint)).unwrap();
+        assert!(resp.is_empty());
+        discover.key(&endpoint);
+        assert!(discover.watch(None).is_none());
+    }
+
+    #[test]
+    fn static_discovers_have_a_unit_key_and_nothing_to_watch() {
+        let endpoint = Endpoint::new("".into());
+        let discover = StaticDiscover::from(vec!["127.0.0.1:8000".parse().unwrap()]);
+        discover.key(&endpoint);
+        assert!(discover.watch(None).is_none());
+
+        let weighted = WeightedStaticDiscover::from(vec![("127.0.0.1:8000".parse().unwrap(), 2)]);
+        weighted.key(&endpoint);
+        assert!(weighted.watch(None).is_none());
     }
 }
