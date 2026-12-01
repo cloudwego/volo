@@ -161,8 +161,8 @@ pub mod tests {
             yield Ok(EchoRequest { message: "Volo".into() });
         };
 
-        let compression_encoding = Some(CompressionEncoding::Gzip(Some(GzipConfig::default())));
-        let mut stream = encode(source, compression_encoding);
+        let compression_encoding = CompressionEncoding::Gzip(Some(GzipConfig::default()));
+        let mut stream = encode(source, Some(compression_encoding));
 
         // frame
         let frame = stream.next().await.unwrap().unwrap();
@@ -173,7 +173,7 @@ pub mod tests {
         let mut compressed_data = BytesMut::from(&data[PREFIX_LEN..]);
         let mut uncompressed_data_mut = BytesMut::new();
         decompress(
-            compression_encoding.unwrap(),
+            compression_encoding,
             &mut compressed_data,
             &mut uncompressed_data_mut,
         )
@@ -195,8 +195,8 @@ pub mod tests {
             yield Ok(EchoRequest { message: "Volo".into() });
         };
 
-        let compression_encoding = Some(CompressionEncoding::Zlib(Some(ZlibConfig::default())));
-        let mut stream = encode(source, compression_encoding);
+        let compression_encoding = CompressionEncoding::Zlib(Some(ZlibConfig::default()));
+        let mut stream = encode(source, Some(compression_encoding));
 
         // frame
         let frame = stream.next().await.unwrap().unwrap();
@@ -207,7 +207,7 @@ pub mod tests {
         let mut compressed_data = BytesMut::from(&data[PREFIX_LEN..]);
         let mut uncompressed_data_mut = BytesMut::new();
         decompress(
-            compression_encoding.unwrap(),
+            compression_encoding,
             &mut compressed_data,
             &mut uncompressed_data_mut,
         )
@@ -229,8 +229,8 @@ pub mod tests {
             yield Ok(EchoRequest { message: "Volo".into() });
         };
 
-        let compression_encoding = Some(CompressionEncoding::Zstd(Some(ZstdConfig::default())));
-        let mut stream = encode(source, compression_encoding);
+        let compression_encoding = CompressionEncoding::Zstd(Some(ZstdConfig::default()));
+        let mut stream = encode(source, Some(compression_encoding));
 
         // frame
         let frame = stream.next().await.unwrap().unwrap();
@@ -241,7 +241,7 @@ pub mod tests {
         let mut compressed_data = BytesMut::from(&data[PREFIX_LEN..]);
         let mut uncompressed_data_mut = BytesMut::new();
         decompress(
-            compression_encoding.unwrap(),
+            compression_encoding,
             &mut compressed_data,
             &mut uncompressed_data_mut,
         )

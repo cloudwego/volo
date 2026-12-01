@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use faststr::FastStr;
 use metainfo::{FastStrMap, TypeMap};
-use volo::{client::Apply, context::Context};
+use volo::{client::Apply, context::Context, net::Addr};
 
 use crate::{context::ClientContext, error::ClientError};
 
@@ -100,10 +100,13 @@ impl CallOpt {
     }
 }
 
-impl Apply<ClientContext> for CallOpt {
+impl<A> Apply<ClientContext<A>> for CallOpt
+where
+    A: Addr,
+{
     type Error = ClientError;
 
-    fn apply(self, cx: &mut ClientContext) -> Result<(), Self::Error> {
+    fn apply(self, cx: &mut ClientContext<A>) -> Result<(), Self::Error> {
         {
             let callee = cx.rpc_info_mut().callee_mut();
             if !self.tags.is_empty() {

@@ -1,6 +1,7 @@
 use http::StatusCode;
 use http_body::Body;
 use motore::{Service, layer::Layer};
+use volo::net::Addr;
 
 use crate::{context::ServerContext, request::Request, response::Response, server::IntoResponse};
 
@@ -40,18 +41,19 @@ pub struct BodyLimitService<S> {
     limit: usize,
 }
 
-impl<S, B> Service<ServerContext, Request<B>> for BodyLimitService<S>
+impl<S, B, A> Service<ServerContext<A>, Request<B>> for BodyLimitService<S>
 where
-    S: Service<ServerContext, Request<B>> + Send + Sync + 'static,
+    S: Service<ServerContext<A>, Request<B>> + Send + Sync + 'static,
     S::Response: IntoResponse,
     B: Body + Send,
+    A: Addr,
 {
     type Response = Response;
     type Error = S::Error;
 
     async fn call(
         &self,
-        cx: &mut ServerContext,
+        cx: &mut ServerContext<A>,
         req: Request<B>,
     ) -> Result<Self::Response, Self::Error> {
         let (parts, body) = req.into_parts();

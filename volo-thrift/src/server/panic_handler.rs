@@ -1,15 +1,18 @@
 use pilota::thrift::{ApplicationException, ApplicationExceptionKind};
-use volo::catch_panic;
+use volo::{catch_panic, net::Addr};
 
 use crate::{ServerError, context::ServerContext};
 
 /// This handler logs the panic info and returns an `InternalServerError` to the client.
 #[inline(never)]
-pub fn log_and_return_exception<Resp>(
-    cx: &mut ServerContext,
+pub fn log_and_return_exception<Resp, A>(
+    cx: &mut ServerContext<A>,
     payload: Box<dyn std::any::Any + Send>,
     panic_info: catch_panic::PanicInfo,
-) -> Result<Resp, ServerError> {
+) -> Result<Resp, ServerError>
+where
+    A: Addr,
+{
     let payload_msg = if let Some(s) = payload.downcast_ref::<String>() {
         s.clone()
     } else if let Some(s) = payload.downcast_ref::<&str>() {
@@ -35,15 +38,16 @@ pub fn log_and_return_exception<Resp>(
 #[derive(Clone, Copy, Default)]
 pub struct LogAndReturnException;
 
-impl<S, Req> catch_panic::Handler<S, ServerContext, Req> for LogAndReturnException
+impl<S, Req, A> catch_panic::Handler<S, ServerContext<A>, Req> for LogAndReturnException
 where
-    S: volo::service::Service<ServerContext, Req, Error = ServerError> + Send + Sync + 'static,
+    S: volo::service::Service<ServerContext<A>, Req, Error = ServerError> + Send + Sync + 'static,
     Req: Send + 'static,
+    A: Addr,
 {
     #[inline(never)]
     fn handle(
         &self,
-        cx: &mut ServerContext,
+        cx: &mut ServerContext<A>,
         payload: Box<dyn std::any::Any + Send>,
         panic_info: catch_panic::PanicInfo,
     ) -> Result<S::Response, S::Error> {

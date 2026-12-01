@@ -13,11 +13,12 @@
 //! [`Server`]: crate::server::Server
 //! [`Router`]: super::router::Router
 
-use std::convert::Infallible;
+use std::{convert::Infallible, net::SocketAddr};
 
 use http::{method::Method, status::StatusCode};
 use motore::{ServiceExt, layer::Layer, service::Service};
 use paste::paste;
+use volo::net::Addr;
 
 use super::{Fallback, Route};
 use crate::{
@@ -36,7 +37,7 @@ use crate::{
 /// # Examples
 ///
 /// ```
-/// use std::convert::Infallible;
+/// use std::{convert::Infallible, net::SocketAddr};
 ///
 /// use volo::service::service_fn;
 /// use volo_http::{
@@ -62,29 +63,32 @@ use crate::{
 /// let app: Router = Router::new().route("/", get(index));
 /// let app: Router = Router::new().route("/", get(index).post(index).head(index));
 /// ```
-pub struct MethodRouter<B = Body, E = Infallible> {
-    options: MethodEndpoint<B, E>,
-    get: MethodEndpoint<B, E>,
-    post: MethodEndpoint<B, E>,
-    put: MethodEndpoint<B, E>,
-    delete: MethodEndpoint<B, E>,
-    head: MethodEndpoint<B, E>,
-    trace: MethodEndpoint<B, E>,
-    connect: MethodEndpoint<B, E>,
-    patch: MethodEndpoint<B, E>,
-    fallback: Fallback<B, E>,
+///
+/// `A` is the address type of the server's contexts; it defaults to [`SocketAddr`].
+pub struct MethodRouter<B = Body, E = Infallible, A: Addr = SocketAddr> {
+    options: MethodEndpoint<B, E, A>,
+    get: MethodEndpoint<B, E, A>,
+    post: MethodEndpoint<B, E, A>,
+    put: MethodEndpoint<B, E, A>,
+    delete: MethodEndpoint<B, E, A>,
+    head: MethodEndpoint<B, E, A>,
+    trace: MethodEndpoint<B, E, A>,
+    connect: MethodEndpoint<B, E, A>,
+    patch: MethodEndpoint<B, E, A>,
+    fallback: Fallback<B, E, A>,
 }
 
-impl<B, E> Service<ServerContext, Request<B>> for MethodRouter<B, E>
+impl<B, E, A> Service<ServerContext<A>, Request<B>> for MethodRouter<B, E, A>
 where
     B: Send,
+    A: Addr,
 {
     type Response = Response;
     type Error = E;
 
     async fn call(
         &self,
-        cx: &mut ServerContext,
+        cx: &mut ServerContext<A>,
         req: Request<B>,
     ) -> Result<Self::Response, Self::Error> {
         let handler = match *req.method() {
@@ -107,20 +111,22 @@ where
     }
 }
 
-impl<B, E> Default for MethodRouter<B, E>
+impl<B, E, A> Default for MethodRouter<B, E, A>
 where
     B: Send + 'static,
     E: 'static,
+    A: Addr,
 {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<B, E> MethodRouter<B, E>
+impl<B, E, A> MethodRouter<B, E, A>
 where
     B: Send + 'static,
     E: 'static,
+    A: Addr,
 {
     fn new() -> Self {
         Self {
@@ -140,11 +146,11 @@ where
     /// Add a new inner layer to all routes in this method router.
     ///
     /// The layer's `Service` should be `Clone + Send + Sync + 'static`.
-    pub fn layer<L, B2, E2>(self, l: L) -> MethodRouter<B2, E2>
+    pub fn layer<L, B2, E2>(self, l: L) -> MethodRouter<B2, E2, A>
     where
-        L: Layer<Route<B, E>> + Clone + Send + Sync + 'static,
-        L::Service: Service<ServerContext, Request<B2>, Error = E2> + Send + Sync + 'static,
-        <L::Service as Service<ServerContext, Request<B2>>>::Response: IntoResponse,
+        L: Layer<Route<B, E, A>> + Clone + Send + Sync + 'static,
+        L::Service: Service<ServerContext<A>, Request<B2>, Error = E2> + Send + Sync + 'static,
+        <L::Service as Service<ServerContext<A>, Request<B2>>>::Response: IntoResponse,
         B2: 'static,
     {
         let Self {
@@ -160,7 +166,7 @@ where
             fallback,
         } = self;
 
-        let layer_fn = move |route: Route<B, E>| {
+        let layer_fn = move |route: Route<B, E, A>| {
             Route::new(
                 l.clone()
                     .layer(route)
@@ -207,8 +213,8 @@ macro_rules! impl_method_register_for_builder {
         #[doc = concat!("Route `", stringify!($method) ,"` requests to the given handler.")]
         pub fn $method<H, T>(mut self, handler: H) -> Self
         where
-            for<'a> H: Handler<T, B, E> + Clone + Send + Sync + 'a,
             B: Send,
+            for<'a> H: Handler<T, B, E, A> + Clone + Send + Sync + 'a,
             T: 'static,
         {
             self.$method = MethodEndpoint::from_handler(handler);
@@ -217,9 +223,9 @@ macro_rules! impl_method_register_for_builder {
 
         paste! {
         #[doc = concat!("Route `", stringify!($method) ,"` requests to the given service.")]
-        pub fn [<$method _service>]<S>(mut self, service: S) -> MethodRouter<B, E>
+        pub fn [<$method _service>]<S>(mut self, service: S) -> MethodRouter<B, E, A>
         where
-            for<'a> S: Service<ServerContext, Request<B>, Error = E>
+            for<'a> S: Service<ServerContext<A>, Request<B>, Error = E>
                 + Send
                 + Sync
                 + 'a,
@@ -233,10 +239,11 @@ macro_rules! impl_method_register_for_builder {
     };
 }
 
-impl<B, E> MethodRouter<B, E>
+impl<B, E, A> MethodRouter<B, E, A>
 where
     B: Send + 'static,
     E: IntoResponse + 'static,
+    A: Addr,
 {
     for_all_methods!(impl_method_register_for_builder);
 
@@ -248,7 +255,7 @@ where
     /// Default is returning "405 Method Not Allowed".
     pub fn fallback<H, T>(mut self, handler: H) -> Self
     where
-        for<'a> H: Handler<T, B, E> + Clone + Send + Sync + 'a,
+        for<'a> H: Handler<T, B, E, A> + Clone + Send + Sync + 'a,
         T: 'static,
     {
         self.fallback = Fallback::from_handler(handler);
@@ -263,7 +270,7 @@ where
     /// Default is returning "405 Method Not Allowed".
     pub fn fallback_service<S>(mut self, service: S) -> Self
     where
-        for<'a> S: Service<ServerContext, Request<B>, Error = E> + Send + Sync + 'a,
+        for<'a> S: Service<ServerContext<A>, Request<B>, Error = E> + Send + Sync + 'a,
         S::Response: IntoResponse,
     {
         self.fallback = Fallback::from_service(service);
@@ -275,12 +282,12 @@ macro_rules! impl_method_register {
     ($( $method:ident ),*) => {
         $(
         #[doc = concat!("Route `", stringify!($method) ,"` requests to the given handler.")]
-        pub fn $method<H, T, B, E>(handler: H) -> MethodRouter<B, E>
+        pub fn $method<H, T, B, E, A: Addr>(handler: H) -> MethodRouter<B, E, A>
         where
-            for<'a> H: Handler<T, B, E> + Clone + Send + Sync + 'a,
-            T: 'static,
             B: Send + 'static,
             E: IntoResponse + 'static,
+            for<'a> H: Handler<T, B, E, A> + Clone + Send + Sync + 'a,
+            T: 'static,
         {
             MethodRouter {
                 $method: MethodEndpoint::from_handler(handler),
@@ -290,15 +297,15 @@ macro_rules! impl_method_register {
 
         paste! {
         #[doc = concat!("Route `", stringify!($method) ,"` requests to the given service.")]
-        pub fn [<$method _service>]<S, B, E>(service: S) -> MethodRouter<B, E>
+        pub fn [<$method _service>]<S, B, E, A: Addr>(service: S) -> MethodRouter<B, E, A>
         where
-            for<'a> S: Service<ServerContext, Request<B>, Error = E>
+            B: Send + 'static,
+            E: IntoResponse + 'static,
+            for<'a> S: Service<ServerContext<A>, Request<B>, Error = E>
                 + Send
                 + Sync
                 + 'a,
             S::Response: IntoResponse,
-            B: Send + 'static,
-            E: IntoResponse + 'static,
         {
             MethodRouter {
                 $method: MethodEndpoint::from_service(service),
@@ -313,12 +320,13 @@ macro_rules! impl_method_register {
 for_all_methods!(impl_method_register);
 
 /// Route any method to the given handler.
-pub fn any<H, T, B, E>(handler: H) -> MethodRouter<B, E>
+pub fn any<H, T, B, E, A>(handler: H) -> MethodRouter<B, E, A>
 where
-    for<'a> H: Handler<T, B, E> + Clone + Send + Sync + 'a,
+    for<'a> H: Handler<T, B, E, A> + Clone + Send + Sync + 'a,
     T: 'static,
     B: Send + 'static,
     E: IntoResponse + 'static,
+    A: Addr,
 {
     MethodRouter {
         fallback: Fallback::from_handler(handler),
@@ -327,12 +335,13 @@ where
 }
 
 /// Route any method to the given service.
-pub fn any_service<S, B, E>(service: S) -> MethodRouter<B, E>
+pub fn any_service<S, B, E, A>(service: S) -> MethodRouter<B, E, A>
 where
-    for<'a> S: Service<ServerContext, Request<B>, Error = E> + Send + Sync + 'a,
+    for<'a> S: Service<ServerContext<A>, Request<B>, Error = E> + Send + Sync + 'a,
     S::Response: IntoResponse,
     B: Send + 'static,
     E: IntoResponse + 'static,
+    A: Addr,
 {
     MethodRouter {
         fallback: Fallback::from_service(service),
@@ -341,19 +350,20 @@ where
 }
 
 #[derive(Default)]
-enum MethodEndpoint<B = Body, E = Infallible> {
+enum MethodEndpoint<B = Body, E = Infallible, A: Addr = SocketAddr> {
     #[default]
     None,
-    Route(Route<B, E>),
+    Route(Route<B, E, A>),
 }
 
-impl<B, E> MethodEndpoint<B, E>
+impl<B, E, A> MethodEndpoint<B, E, A>
 where
     B: Send + 'static,
+    A: Addr,
 {
     fn from_handler<H, T>(handler: H) -> Self
     where
-        for<'a> H: Handler<T, B, E> + Clone + Send + Sync + 'a,
+        for<'a> H: Handler<T, B, E, A> + Clone + Send + Sync + 'a,
         T: 'static,
         E: 'static,
     {
@@ -362,7 +372,7 @@ where
 
     fn from_service<S>(service: S) -> Self
     where
-        for<'a> S: Service<ServerContext, Request<B>, Error = E> + Send + Sync + 'a,
+        for<'a> S: Service<ServerContext<A>, Request<B>, Error = E> + Send + Sync + 'a,
         S::Response: IntoResponse,
     {
         Self::Route(Route::new(
@@ -370,9 +380,9 @@ where
         ))
     }
 
-    fn map<F, B2, E2>(self, f: F) -> MethodEndpoint<B2, E2>
+    fn map<B2, E2, F>(self, f: F) -> MethodEndpoint<B2, E2, A>
     where
-        F: FnOnce(Route<B, E>) -> Route<B2, E2> + Clone + 'static,
+        F: FnOnce(Route<B, E, A>) -> Route<B2, E2, A> + Clone + 'static,
     {
         match self {
             Self::None => MethodEndpoint::None,

@@ -7,7 +7,7 @@ mod meta;
 mod router;
 mod service;
 
-use std::{fmt, io, time::Duration};
+use std::{fmt, future::Future, io, net::SocketAddr, time::Duration};
 
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use incoming::IncomingService;
@@ -18,11 +18,12 @@ use motore::{
     service::Service,
 };
 pub use service::ServiceBuilder;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tower::util::BoxCloneService;
 #[cfg(feature = "__tls")]
-use volo::net::tls::ServerTlsConfig;
+use volo::net::tls::{ServerTlsConfig, TlsIncoming};
 use volo::{
-    net::{conn::Conn, incoming::Incoming},
+    net::{Addr, MakeIncoming, conn::Connection, incoming::Incoming},
     spawn,
 };
 
@@ -45,25 +46,40 @@ pub trait NamedService {
 }
 
 /// A server for a gRPC service.
+///
+/// `A` is the address type of the transport the server listens on; it defaults to [`SocketAddr`],
+/// the address of the built-in socket transport, and is fixed by the listener passed to
+/// [`run`](Self::run), whose connections must report peers of that type.
 #[derive(Clone)]
-pub struct Server<IL = Identity, OL = tower::layer::util::Identity, SP = DefaultProvider> {
+pub struct Server<
+    IL = Identity,
+    OL = tower::layer::util::Identity,
+    SP = DefaultProvider,
+    A: Addr = SocketAddr,
+> {
     inner_layer: IL,
     outer_layer: OL,
     http2_config: Http2Config,
-    router: Router,
+    router: Router<BoxBody, A>,
     span_provider: SP,
 
     #[cfg(feature = "__tls")]
     tls_config: Option<ServerTlsConfig>,
 }
 
-impl Default for Server<Identity, tower::layer::util::Identity, DefaultProvider> {
+impl<A> Default for Server<Identity, tower::layer::util::Identity, DefaultProvider, A>
+where
+    A: Addr,
+{
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Server<Identity, tower::layer::util::Identity, DefaultProvider> {
+impl<A> Server<Identity, tower::layer::util::Identity, DefaultProvider, A>
+where
+    A: Addr,
+{
     /// Creates a new [`Server`].
     pub fn new() -> Self {
         Self {
@@ -79,12 +95,16 @@ impl Server<Identity, tower::layer::util::Identity, DefaultProvider> {
     }
 }
 
-impl<IL, OL, SP> Server<IL, OL, SP> {
+impl<IL, OL, SP, A> Server<IL, OL, SP, A>
+where
+    A: Addr,
+{
     #[cfg(feature = "__tls")]
     #[cfg_attr(docsrs, doc(cfg(any(feature = "rustls", feature = "native-tls"))))]
     /// Sets the TLS configuration for the server.
     ///
-    /// If not set, the server will not use TLS.
+    /// If not set, the server will not use TLS. With it, every connection the listener accepts
+    /// goes through a TLS handshake first ([`TlsIncoming`]).
     pub fn tls_config(mut self, value: impl Into<ServerTlsConfig>) -> Self {
         self.tls_config = Some(value.into());
         self
@@ -206,7 +226,7 @@ impl<IL, OL, SP> Server<IL, OL, SP> {
     ///
     /// The overall order for layers is: transport -> IncomingService -> outer -> MetaService ->
     /// \[inner\].
-    pub fn layer<Inner>(self, layer: Inner) -> Server<Stack<Inner, IL>, OL, SP> {
+    pub fn layer<Inner>(self, layer: Inner) -> Server<Stack<Inner, IL>, OL, SP, A> {
         Server {
             inner_layer: Stack::new(layer, self.inner_layer),
             outer_layer: self.outer_layer,
@@ -232,7 +252,7 @@ impl<IL, OL, SP> Server<IL, OL, SP> {
     ///
     /// The overall order for layers is: transport -> IncomingService -> outer -> MetaService ->
     /// \[inner\].
-    pub fn layer_front<Front>(self, layer: Front) -> Server<Stack<IL, Front>, OL, SP> {
+    pub fn layer_front<Front>(self, layer: Front) -> Server<Stack<IL, Front>, OL, SP, A> {
         Server {
             inner_layer: Stack::new(self.inner_layer, layer),
             outer_layer: self.outer_layer,
@@ -261,7 +281,7 @@ impl<IL, OL, SP> Server<IL, OL, SP> {
     pub fn layer_tower<Outer>(
         self,
         layer: Outer,
-    ) -> Server<IL, tower::layer::util::Stack<Outer, OL>, SP> {
+    ) -> Server<IL, tower::layer::util::Stack<Outer, OL>, SP, A> {
         Server {
             inner_layer: self.inner_layer,
             outer_layer: tower::layer::util::Stack::new(layer, self.outer_layer),
@@ -276,8 +296,12 @@ impl<IL, OL, SP> Server<IL, OL, SP> {
     /// Adds a new service to the router.
     pub fn add_service<S>(self, s: S) -> Self
     where
-        S: Service<ServerContext, Request<BoxBody>, Response = Response<BoxBody>, Error = Status>
-            + NamedService
+        S: Service<
+                ServerContext<A>,
+                Request<BoxBody>,
+                Response = Response<BoxBody>,
+                Error = Status,
+            > + NamedService
             + Clone
             + Send
             + Sync
@@ -295,7 +319,10 @@ impl<IL, OL, SP> Server<IL, OL, SP> {
     }
 
     /// Set a [`SpanProvider`] to the server.
-    pub fn span_provider<P: SpanProvider>(self, provider: P) -> Server<IL, OL, P> {
+    pub fn span_provider<P>(self, provider: P) -> Server<IL, OL, P, A>
+    where
+        P: SpanProvider,
+    {
         Server {
             inner_layer: self.inner_layer,
             outer_layer: self.outer_layer,
@@ -309,22 +336,23 @@ impl<IL, OL, SP> Server<IL, OL, SP> {
 
     /// The main entry point for the server.
     /// Runs server with a stop signal to control graceful shutdown.
-    pub async fn run_with_shutdown<
-        A: volo::net::MakeIncoming,
-        F: std::future::Future<Output = io::Result<()>>,
-    >(
-        self,
-        incoming: A,
-        signal: F,
-    ) -> Result<(), BoxError>
+    ///
+    /// The listener's connections must report peers of the server's address type `A`:
+    /// [`SocketAddr`] for the built-in TCP listener, a transport's own type for its listener, and
+    /// `Either` of both for an [`EitherIncoming`](volo::net::EitherIncoming).
+    pub async fn run_with_shutdown<MI, F>(self, incoming: MI, signal: F) -> Result<(), BoxError>
     where
-        IL: Layer<Router>,
-        IL::Service: Service<ServerContext, Request<BoxBody>, Response = Response<BoxBody>>
+        MI: MakeIncoming,
+        MI::Incoming:
+            Incoming<Conn: Connection<Address = A> + AsyncRead + AsyncWrite + Unpin + Sync>,
+        F: Future<Output = io::Result<()>>,
+        IL: Layer<Router<BoxBody, A>>,
+        IL::Service: Service<ServerContext<A>, Request<BoxBody>, Response = Response<BoxBody>>
             + Clone
             + Send
             + Sync
             + 'static,
-        <IL::Service as Service<ServerContext, Request<BoxBody>>>::Error: Into<Status>,
+        <IL::Service as Service<ServerContext<A>, Request<BoxBody>>>::Error: Into<Status>,
         OL: tower::Layer<
                 tower::util::BoxCloneService<
                     hyper::Request<BoxBody>,
@@ -341,127 +369,42 @@ impl<IL, OL, SP> Server<IL, OL, SP> {
             Into<Status> + Send + Sync + std::error::Error,
         SP: SpanProvider,
     {
-        let mut incoming = incoming.make_incoming().await?;
+        let incoming = incoming.make_incoming().await?;
         tracing::info!("[VOLO] server start at: {:?}", incoming);
 
         let service = self
             .outer_layer
-            .layer(BoxCloneService::new(MetaService::new(
+            .layer(BoxCloneService::new(MetaService::<_, _, A>::new(
                 self.inner_layer.layer(self.router),
                 self.span_provider,
             )));
 
-        tokio::pin!(signal);
-        let (tx, rx) = tokio::sync::watch::channel(());
-
-        loop {
-            tokio::select! {
-                _ = &mut signal => {
-                    drop(rx);
-                    tracing::info!("[VOLO] graceful shutdown");
-                    let _ = tx.send(());
-                    // Waits for receivers to drop.
-                    tx.closed().await;
-                    return Ok(());
-                },
-                conn = incoming.accept() => {
-                    let conn: Conn = match conn? {
-                        Some(c) => c,
-                        None => return Ok(()),
-                    };
-                    #[cfg(feature = "__tls")]
-                    let conn = {
-                        let Conn {
-                            stream,
-                            info,
-                        } = conn;
-                        // Only perform TLS handshake if either rustls or native-tls is configured
-                        match (stream, self.tls_config.as_ref().map(|o| &o.acceptor)) {
-                            (volo::net::conn::ConnStream::Tcp(tcp), Some(tls_acceptor)) => {
-                                let stream = match tls_acceptor.accept(tcp).await {
-                                    Ok(stream) => stream,
-                                    Err(err) => {
-                                        tracing::debug!("[VOLO] TLS handshake error: {:?}", err);
-                                        continue;
-                                    },
-                                };
-                                Conn {
-                                    stream,
-                                    info,
-                                }
-                            },
-                            (stream, _) => Conn {
-                                stream,
-                                info
-                            },
-                        }
-                    };
-
-                    tracing::trace!("[VOLO] recv a connection from: {:?}", conn.info.peer_addr);
-                    let peer_addr = conn.info.peer_addr.clone();
-
-                    let service = IncomingService::new(service.clone(), peer_addr);
-
-                    // init server
-                    let mut server = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
-                    if !self.http2_config.accept_http1 {
-                        server = server.http2_only();
-                    }
-                    server
-                        .http2()
-                        .initial_stream_window_size(self.http2_config.init_stream_window_size)
-                        .timer(TokioTimer::new())
-                        .initial_connection_window_size(self.http2_config.init_connection_window_size)
-                        .adaptive_window(self.http2_config.adaptive_window)
-                        .max_concurrent_streams(self.http2_config.max_concurrent_streams)
-                        .keep_alive_interval(self.http2_config.http2_keepalive_interval)
-                        .keep_alive_timeout(self.http2_config.http2_keepalive_timeout)
-                        .max_frame_size(self.http2_config.max_frame_size)
-                        .max_send_buf_size(self.http2_config.max_send_buf_size)
-                        .max_header_list_size(self.http2_config.max_header_list_size);
-
-                    let mut watch = rx.clone();
-                    spawn(async move {
-                        let mut http_conn = std::pin::pin!(server.serve_connection(
-                            TokioIo::new(conn),
-                            hyper::service::service_fn(move |req| {
-                                let mut service = service.clone();
-                                async move {
-                                    tower::Service::call(&mut service, req).await
-                                }
-                            })
-                        ));
-                        loop {
-                            tokio::select! {
-                                _ = watch.changed() => {
-                                    tracing::trace!("[VOLO] closing a pending connection");
-                                    // Graceful shutdown.
-                                    http_conn.as_mut().graceful_shutdown();
-                                },
-                                result = &mut http_conn => {
-                                    if let Err(err) = result {
-                                        tracing::debug!("[VOLO] connection error: {:?}", err);
-                                    }
-                                    break;
-                                },
-                            }
-                        }
-                    });
-                },
-            }
+        #[cfg(feature = "__tls")]
+        if let Some(tls_config) = self.tls_config {
+            return serve(
+                TlsIncoming::new(incoming, tls_config),
+                service,
+                self.http2_config,
+                signal,
+            )
+            .await;
         }
+        serve(incoming, service, self.http2_config, signal).await
     }
 
     /// The main entry point for the server.
-    pub async fn run<A: volo::net::MakeIncoming>(self, incoming: A) -> Result<(), BoxError>
+    pub async fn run<MI>(self, incoming: MI) -> Result<(), BoxError>
     where
-        IL: Layer<Router>,
-        IL::Service: Service<ServerContext, Request<BoxBody>, Response = Response<BoxBody>>
+        MI: MakeIncoming,
+        MI::Incoming:
+            Incoming<Conn: Connection<Address = A> + AsyncRead + AsyncWrite + Unpin + Sync>,
+        IL: Layer<Router<BoxBody, A>>,
+        IL::Service: Service<ServerContext<A>, Request<BoxBody>, Response = Response<BoxBody>>
             + Clone
             + Send
             + Sync
             + 'static,
-        <IL::Service as Service<ServerContext, Request<BoxBody>>>::Error: Into<Status>,
+        <IL::Service as Service<ServerContext<A>, Request<BoxBody>>>::Error: Into<Status>,
         OL: tower::Layer<
                 tower::util::BoxCloneService<
                     hyper::Request<BoxBody>,
@@ -483,7 +426,102 @@ impl<IL, OL, SP> Server<IL, OL, SP> {
     }
 }
 
-impl<IL, OL, SP> fmt::Debug for Server<IL, OL, SP> {
+/// Accepts connections until `signal` fires or the listener is exhausted, and serves each one on
+/// its own task.
+async fn serve<F, I, S>(
+    mut incoming: I,
+    service: S,
+    http2_config: Http2Config,
+    signal: F,
+) -> Result<(), BoxError>
+where
+    F: Future<Output = io::Result<()>>,
+    I: Incoming,
+    I::Conn: AsyncRead + AsyncWrite + Unpin,
+    S: tower::Service<hyper::Request<BoxBody>, Response = hyper::Response<BoxBody>>
+        + Clone
+        + Send
+        + 'static,
+    S::Future: Send + 'static,
+    S::Error: Into<Status> + Send + Sync + std::error::Error,
+{
+    tokio::pin!(signal);
+    let (tx, rx) = tokio::sync::watch::channel(());
+
+    loop {
+        tokio::select! {
+            _ = &mut signal => {
+                drop(rx);
+                tracing::info!("[VOLO] graceful shutdown");
+                let _ = tx.send(());
+                // Waits for receivers to drop.
+                tx.closed().await;
+                return Ok(());
+            },
+            conn = incoming.accept() => {
+                let conn = match conn? {
+                    Some(c) => c,
+                    None => return Ok(()),
+                };
+                let peer_addr = conn.peer_addr();
+                tracing::trace!("[VOLO] recv a connection from: {:?}", peer_addr);
+
+                let service = IncomingService::new(service.clone(), peer_addr);
+
+                // init server
+                let mut server = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+                if !http2_config.accept_http1 {
+                    server = server.http2_only();
+                }
+                server
+                    .http2()
+                    .initial_stream_window_size(http2_config.init_stream_window_size)
+                    .timer(TokioTimer::new())
+                    .initial_connection_window_size(http2_config.init_connection_window_size)
+                    .adaptive_window(http2_config.adaptive_window)
+                    .max_concurrent_streams(http2_config.max_concurrent_streams)
+                    .keep_alive_interval(http2_config.http2_keepalive_interval)
+                    .keep_alive_timeout(http2_config.http2_keepalive_timeout)
+                    .max_frame_size(http2_config.max_frame_size)
+                    .max_send_buf_size(http2_config.max_send_buf_size)
+                    .max_header_list_size(http2_config.max_header_list_size);
+
+                let mut watch = rx.clone();
+                spawn(async move {
+                    let mut http_conn = std::pin::pin!(server.serve_connection(
+                        TokioIo::new(conn),
+                        hyper::service::service_fn(move |req| {
+                            let mut service = service.clone();
+                            async move {
+                                tower::Service::call(&mut service, req).await
+                            }
+                        })
+                    ));
+                    loop {
+                        tokio::select! {
+                            _ = watch.changed() => {
+                                tracing::trace!("[VOLO] closing a pending connection");
+                                // Graceful shutdown.
+                                http_conn.as_mut().graceful_shutdown();
+                            },
+                            result = &mut http_conn => {
+                                if let Err(err) = result {
+                                    tracing::debug!("[VOLO] connection error: {:?}", err);
+                                }
+                                break;
+                            },
+                        }
+                    }
+                });
+            },
+        }
+    }
+}
+
+impl<IL, OL, SP, A> fmt::Debug for Server<IL, OL, SP, A>
+where
+    A: Addr,
+{
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Server")
             .field("http2_config", &self.http2_config)

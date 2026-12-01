@@ -1,29 +1,17 @@
-use std::{
-    fmt,
-    future::Future,
-    io,
-    task::{Context, Poll},
+use std::{fmt, future::Future, io, net::SocketAddr};
+
+use futures::future;
+use tokio::net::TcpListener;
+
+use super::{
+    conn::{Conn, ConnInfo, Connection},
+    either::Either,
 };
 
-use futures::Stream;
-use pin_project::pin_project;
-use tokio::net::TcpListener;
-#[cfg(target_family = "unix")]
-use tokio::net::UnixListener;
-#[cfg(target_family = "unix")]
-use tokio_stream::wrappers::UnixListenerStream;
-use tokio_stream::{StreamExt, wrappers::TcpListenerStream};
-
-use super::{Address, conn::Conn};
-
-#[pin_project(project = IncomingProj)]
+/// The built-in listener: accepts TCP connections as [`Conn`]s.
 #[derive(Debug)]
-pub enum DefaultIncoming {
-    Tcp(#[pin] TcpListenerStream),
-    #[cfg(target_family = "unix")]
-    Unix(#[pin] UnixListenerStream),
-    #[cfg(feature = "shmipc")]
-    Shmipc(#[pin] super::shmipc::conn::ListenerStream),
+pub struct DefaultIncoming {
+    listener: TcpListener,
 }
 
 impl MakeIncoming for DefaultIncoming {
@@ -35,37 +23,36 @@ impl MakeIncoming for DefaultIncoming {
 }
 
 impl From<TcpListener> for DefaultIncoming {
-    fn from(l: TcpListener) -> Self {
-        DefaultIncoming::Tcp(TcpListenerStream::new(l))
-    }
-}
-
-#[cfg(target_family = "unix")]
-impl From<UnixListener> for DefaultIncoming {
-    fn from(l: UnixListener) -> Self {
-        DefaultIncoming::Unix(UnixListenerStream::new(l))
-    }
-}
-
-#[cfg(feature = "shmipc")]
-impl From<super::shmipc::Listener> for DefaultIncoming {
-    fn from(value: super::shmipc::Listener) -> Self {
-        DefaultIncoming::Shmipc(super::shmipc::conn::ListenerStream::new(value))
+    fn from(listener: TcpListener) -> Self {
+        DefaultIncoming { listener }
     }
 }
 
 pub trait Incoming: fmt::Debug + Send + 'static {
-    fn accept(&mut self) -> impl Future<Output = io::Result<Option<Conn>>> + Send;
+    /// The connections this listener accepts.
+    type Conn: Connection;
+
+    /// Accepts the next connection, or `None` once the listener is exhausted.
+    ///
+    /// Combinators such as [`EitherIncoming`] race several listeners, so the returned future must
+    /// be cancel safe: dropping it must not lose an accepted connection.
+    fn accept(&mut self) -> impl Future<Output = io::Result<Option<Self::Conn>>> + Send;
 }
 
 impl Incoming for DefaultIncoming {
+    type Conn = Conn;
+
+    /// `TcpListener::accept` is cancel safe, as [`Incoming::accept`] requires.
     async fn accept(&mut self) -> io::Result<Option<Conn>> {
-        if let Some(conn) = self.try_next().await? {
-            tracing::trace!("[VOLO] recv a connection from: {:?}", conn.info.peer_addr);
-            Ok(Some(conn))
-        } else {
-            Ok(None)
-        }
+        let (stream, peer_addr) = self.listener.accept().await?;
+        let _ = stream.set_nodelay(true);
+        tracing::trace!("[VOLO] recv a connection from: {:?}", peer_addr);
+        Ok(Some(Conn::new(
+            stream,
+            ConnInfo {
+                peer_addr: Some(peer_addr),
+            },
+        )))
     }
 }
 
@@ -75,61 +62,95 @@ pub trait MakeIncoming {
     fn make_incoming(self) -> impl Future<Output = io::Result<Self::Incoming>> + Send;
 }
 
+/// Serves two listeners at once, for example a transport-specific listener next to a plain socket.
+///
+/// `EitherIncoming<A, B>` is both a [`MakeIncoming`] (when `A` and `B` are) and an [`Incoming`]
+/// (when `A` and `B` are). Its connections are [`Either<A::Conn, B::Conn>`](Either) and their peer
+/// addresses `Either<A::Address, B::Address>`, so the protocol layer stays statically dispatched
+/// over both transports and the server's contexts carry the composed address type.
+///
+/// The left listener is polled first on every accept, and the combinator ends as soon as either
+/// listener reports that it is exhausted.
+#[derive(Debug)]
+pub struct EitherIncoming<A, B> {
+    left: A,
+    right: B,
+}
+
+impl<A, B> EitherIncoming<A, B> {
+    pub const fn new(left: A, right: B) -> Self {
+        Self { left, right }
+    }
+}
+
+impl<A, B> MakeIncoming for EitherIncoming<A, B>
+where
+    A: MakeIncoming + Send,
+    B: MakeIncoming + Send,
+{
+    type Incoming = EitherIncoming<A::Incoming, B::Incoming>;
+
+    async fn make_incoming(self) -> io::Result<Self::Incoming> {
+        Ok(EitherIncoming {
+            left: self.left.make_incoming().await?,
+            right: self.right.make_incoming().await?,
+        })
+    }
+}
+
+impl<A, B> Incoming for EitherIncoming<A, B>
+where
+    A: Incoming,
+    B: Incoming,
+{
+    type Conn = Either<A::Conn, B::Conn>;
+
+    async fn accept(&mut self) -> io::Result<Option<Self::Conn>> {
+        let left = self.left.accept();
+        let right = self.right.accept();
+        futures::pin_mut!(left, right);
+        // `select` polls the left future first, which keeps the left listener preferred.
+        match future::select(left, right).await {
+            future::Either::Left((conn, _)) => conn.map(|conn| conn.map(Either::Left)),
+            future::Either::Right((conn, _)) => conn.map(|conn| conn.map(Either::Right)),
+        }
+    }
+}
+
+/// Listens on a TCP socket address. On Unix the listener is bound with the platform's maximum
+/// backlog and takes part in hot restart.
 #[cfg(target_family = "unix")]
-impl MakeIncoming for Address {
+impl MakeIncoming for SocketAddr {
     type Incoming = DefaultIncoming;
 
     async fn make_incoming(self) -> io::Result<Self::Incoming> {
-        match self {
-            Address::Ip(addr) => {
-                let listener = unix_helper::create_tcp_listener_with_max_backlog(addr).await;
-                TcpListener::from_std(listener?).map(DefaultIncoming::from)
-            }
-            Address::Unix(addr) => {
-                let listener = unix_helper::create_unix_listener_with_max_backlog(
-                    addr.as_pathname().ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::AddrNotAvailable,
-                            "cannot create unnamed socket",
-                        )
-                    })?,
-                )
-                .await;
-                UnixListener::from_std(listener?).map(DefaultIncoming::from)
-            }
-            #[cfg(feature = "shmipc")]
-            Address::Shmipc(addr) => super::shmipc::conn::Listener::listen(addr, None)
-                .await
-                .map(DefaultIncoming::from),
-        }
+        let listener = unix_helper::create_tcp_listener_with_max_backlog(self).await?;
+        TcpListener::from_std(listener).map(DefaultIncoming::from)
     }
 }
 
+/// Listens on a TCP socket address.
 #[cfg(not(target_family = "unix"))]
-impl MakeIncoming for Address {
+impl MakeIncoming for SocketAddr {
     type Incoming = DefaultIncoming;
 
     async fn make_incoming(self) -> io::Result<Self::Incoming> {
-        match self {
-            Address::Ip(addr) => TcpListener::bind(addr).await.map(DefaultIncoming::from),
-            #[cfg(target_family = "unix")]
-            Address::Unix(addr) => UnixListener::bind(addr).map(DefaultIncoming::from),
-        }
+        TcpListener::bind(self).await.map(DefaultIncoming::from)
     }
 }
 
-impl Stream for DefaultIncoming {
-    type Item = io::Result<Conn>;
-
-    fn poll_next(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match self.project() {
-            IncomingProj::Tcp(s) => s.poll_next(cx).map_ok(Conn::from),
-            #[cfg(target_family = "unix")]
-            IncomingProj::Unix(s) => s.poll_next(cx).map_ok(Conn::from),
-            #[cfg(feature = "shmipc")]
-            IncomingProj::Shmipc(s) => s.poll_next(cx).map_ok(Conn::from),
-        }
-    }
+/// Binds a Unix domain socket listener at `path` with the platform's maximum backlog, taking the
+/// socket over from the parent process during a hot restart when one is in progress.
+///
+/// The built-in listener is TCP only; a Unix socket transport outside volo, such as
+/// `volo-unixsocket`, uses this so that its listeners take part in hot restart the same way the
+/// built-in TCP listener does.
+#[cfg(target_family = "unix")]
+pub async fn bind_unix_listener<P>(path: P) -> io::Result<std::os::unix::net::UnixListener>
+where
+    P: AsRef<std::path::Path>,
+{
+    unix_helper::create_unix_listener_with_max_backlog(path).await
 }
 
 #[cfg(target_family = "unix")]

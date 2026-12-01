@@ -1,11 +1,18 @@
-use std::time::Duration;
+use std::{
+    any::{Any, TypeId},
+    cell::RefCell,
+    net::SocketAddr,
+    time::Duration,
+};
 
+use ahash::AHashMap;
 use chrono::{DateTime, Local};
 use paste::paste;
 use pilota::thrift::TMessageIdentifier;
 use volo::{
     FastStr,
     context::{Context, Reusable, Role, RpcCx, RpcInfo},
+    net::Addr,
     newtype_impl_context,
 };
 
@@ -207,14 +214,22 @@ pub struct ServerCxInner {
     pub common_stats: CommonStats,
 }
 
+/// The client-side context of one RPC.
+///
+/// `A` is the address type of the transport the client dials with; it defaults to [`SocketAddr`],
+/// the address of the built-in socket transport, and is fixed by the client builder's
+/// `make_transport`.
 #[derive(Debug)]
-pub struct ClientContext(pub(crate) RpcCx<ClientCxInner, Config>);
+pub struct ClientContext<A: Addr = SocketAddr>(pub(crate) RpcCx<ClientCxInner, Config, A>);
 
-newtype_impl_context!(ClientContext, Config, 0);
+newtype_impl_context!(ClientContext<A>, Config, 0);
 
-impl ClientContext {
+impl<A> ClientContext<A>
+where
+    A: Addr,
+{
     #[inline]
-    pub fn new(seq_id: i32, ri: RpcInfo<Config>, msg_type: TMessageType) -> Self {
+    pub fn new(seq_id: i32, ri: RpcInfo<Config, A>, msg_type: TMessageType) -> Self {
         Self(RpcCx::new(
             ri,
             ClientCxInner {
@@ -241,8 +256,11 @@ impl ClientContext {
     }
 }
 
-impl std::ops::Deref for ClientContext {
-    type Target = RpcCx<ClientCxInner, Config>;
+impl<A> std::ops::Deref for ClientContext<A>
+where
+    A: Addr,
+{
+    type Target = RpcCx<ClientCxInner, Config, A>;
 
     #[inline]
     fn deref(&self) -> &Self::Target {
@@ -250,27 +268,102 @@ impl std::ops::Deref for ClientContext {
     }
 }
 
-impl std::ops::DerefMut for ClientContext {
+impl<A> std::ops::DerefMut for ClientContext<A>
+where
+    A: Addr,
+{
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
     }
 }
 
+const CONTEXT_CACHE_CAPACITY: usize = 128;
+
+/// A per-thread pool of contexts, one list per context type, so contexts are recycled instead of
+/// allocated for every request whatever address type a client or server uses.
+///
+/// `D` is the default context type; its list is reached with one type-id compare and no hashing.
+/// Contexts over other address types are kept in lists keyed by their type.
+pub struct ContextCache<D: 'static> {
+    default: Vec<D>,
+    others: AHashMap<TypeId, Box<dyn Any>>,
+}
+
+impl<D> ContextCache<D>
+where
+    D: 'static,
+{
+    fn new() -> Self {
+        Self {
+            default: Vec::with_capacity(CONTEXT_CACHE_CAPACITY),
+            others: AHashMap::new(),
+        }
+    }
+
+    /// Takes a cached context of type `T`, if there is one.
+    #[inline]
+    pub fn pop<T>(&mut self) -> Option<T>
+    where
+        T: 'static,
+    {
+        if TypeId::of::<T>() == TypeId::of::<D>() {
+            return (&mut self.default as &mut dyn Any)
+                .downcast_mut::<Vec<T>>()
+                .expect("the default list holds the default context type")
+                .pop();
+        }
+        self.others
+            .get_mut(&TypeId::of::<T>())?
+            .downcast_mut::<Vec<T>>()?
+            .pop()
+    }
+
+    /// Returns a context to the cache; it is dropped if the list for its type is full.
+    #[inline]
+    pub fn push<T>(&mut self, cx: T)
+    where
+        T: 'static,
+    {
+        let list = if TypeId::of::<T>() == TypeId::of::<D>() {
+            (&mut self.default as &mut dyn Any)
+                .downcast_mut::<Vec<T>>()
+                .expect("the default list holds the default context type")
+        } else {
+            self.others
+                .entry(TypeId::of::<T>())
+                .or_insert_with(|| Box::new(Vec::<T>::with_capacity(CONTEXT_CACHE_CAPACITY)))
+                .downcast_mut::<Vec<T>>()
+                .expect("a list is keyed by the type it holds")
+        };
+        if list.len() < list.capacity() {
+            list.push(cx);
+        }
+    }
+}
+
 thread_local! {
     #[doc(hidden)]
     /// This should only be used in the generated code.
-    pub static CLIENT_CONTEXT_CACHE: std::cell::RefCell<Vec<ClientContext>> = std::cell::RefCell::new(Vec::with_capacity(128));
+    pub static CLIENT_CONTEXT_CACHE: RefCell<ContextCache<ClientContext>> = RefCell::new(ContextCache::new());
 }
 
 thread_local! {
-    pub(crate) static SERVER_CONTEXT_CACHE: std::cell::RefCell<Vec<ServerContext>> = std::cell::RefCell::new(Vec::with_capacity(128));
+    pub(crate) static SERVER_CONTEXT_CACHE: RefCell<ContextCache<ServerContext>> = RefCell::new(ContextCache::new());
 }
 
+/// The server-side context of one RPC.
+///
+/// `A` is the address type of the transport the server listens on; it defaults to [`SocketAddr`],
+/// the address of the built-in socket transport, and is fixed by the listener passed to
+/// `Server::run`.
 #[derive(Debug)]
-pub struct ServerContext(pub(crate) RpcCx<ServerCxInner, Config>);
+pub struct ServerContext<A: Addr = SocketAddr>(pub(crate) RpcCx<ServerCxInner, Config, A>);
 
-impl Default for ServerContext {
+impl<A> Default for ServerContext<A>
+where
+    A: Addr,
+{
     #[inline]
     fn default() -> Self {
         Self(RpcCx::new(
@@ -280,10 +373,13 @@ impl Default for ServerContext {
     }
 }
 
-newtype_impl_context!(ServerContext, Config, 0);
+newtype_impl_context!(ServerContext<A>, Config, 0);
 
-impl std::ops::Deref for ServerContext {
-    type Target = RpcCx<ServerCxInner, Config>;
+impl<A> std::ops::Deref for ServerContext<A>
+where
+    A: Addr,
+{
+    type Target = RpcCx<ServerCxInner, Config, A>;
 
     #[inline]
     fn deref(&self) -> &Self::Target {
@@ -291,7 +387,10 @@ impl std::ops::Deref for ServerContext {
     }
 }
 
-impl std::ops::DerefMut for ServerContext {
+impl<A> std::ops::DerefMut for ServerContext<A>
+where
+    A: Addr,
+{
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
@@ -320,7 +419,10 @@ pub trait ThriftContext: volo::context::Context<Config = Config> + Send + 'stati
     fn set_idl_service_name(&mut self, _name: FastStr);
 }
 
-impl ThriftContext for ClientContext {
+impl<A> ThriftContext for ClientContext<A>
+where
+    A: Addr,
+{
     #[inline]
     fn encode_conn_reset(&self) -> bool {
         false
@@ -365,7 +467,10 @@ impl ThriftContext for ClientContext {
     }
 }
 
-impl ThriftContext for ServerContext {
+impl<A> ThriftContext for ServerContext<A>
+where
+    A: Addr,
+{
     #[inline]
     fn encode_conn_reset(&self) -> bool {
         self.transport.is_conn_reset()
@@ -508,11 +613,14 @@ impl Reusable for Config {
     }
 }
 
-impl ::volo::client::Apply<ClientContext> for CallOpt {
+impl<A> ::volo::client::Apply<ClientContext<A>> for CallOpt<A>
+where
+    A: Addr,
+{
     type Error = crate::ClientError;
 
     #[inline]
-    fn apply(self, cx: &mut ClientContext) -> Result<(), Self::Error> {
+    fn apply(self, cx: &mut ClientContext<A>) -> Result<(), Self::Error> {
         let caller = cx.rpc_info.caller_mut();
         if !self.caller_faststr_tags.is_empty() {
             caller.faststr_tags.extend(self.caller_faststr_tags);
@@ -543,7 +651,7 @@ mod tests {
 
     #[test]
     fn test_rpcinfo() {
-        let ri = &ClientContext::new(
+        let ri = &ClientContext::<std::net::SocketAddr>::new(
             1,
             RpcInfo::with_role(Role::Client),
             pilota::thrift::TMessageType::Call,

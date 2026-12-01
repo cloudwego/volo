@@ -1,9 +1,9 @@
-use std::time::Duration;
+use std::{net::SocketAddr, time::Duration};
 
 use chrono::{DateTime, Local};
 use paste::paste;
 pub use volo::context::*;
-use volo::newtype_impl_context;
+use volo::{net::Addr, newtype_impl_context};
 
 use crate::codec::compression::CompressionEncoding;
 
@@ -70,12 +70,19 @@ pub struct ClientCxInner {
 
 /// A context for client to pass information such as `RpcInfo` and `Config` between middleware
 /// during the rpc call lifecycle.
-pub struct ClientContext(pub(crate) RpcCx<ClientCxInner, Config>);
+///
+/// `A` is the address type of the transport the client dials with; it defaults to [`SocketAddr`],
+/// the address of the built-in socket transport, and is fixed by the client builder's
+/// `make_transport`.
+pub struct ClientContext<A: Addr = SocketAddr>(pub(crate) RpcCx<ClientCxInner, Config, A>);
 
-newtype_impl_context!(ClientContext, Config, 0);
+newtype_impl_context!(ClientContext<A>, Config, 0);
 
-impl ClientContext {
-    pub fn new(ri: RpcInfo<Config>) -> Self {
+impl<A> ClientContext<A>
+where
+    A: Addr,
+{
+    pub fn new(ri: RpcInfo<Config, A>) -> Self {
         Self(RpcCx::new(
             ri,
             ClientCxInner {
@@ -85,14 +92,20 @@ impl ClientContext {
     }
 }
 
-impl Default for ClientContext {
+impl<A> Default for ClientContext<A>
+where
+    A: Addr,
+{
     fn default() -> Self {
         Self::new(RpcInfo::with_role(Role::Client))
     }
 }
 
-impl std::ops::Deref for ClientContext {
-    type Target = RpcCx<ClientCxInner, Config>;
+impl<A> std::ops::Deref for ClientContext<A>
+where
+    A: Addr,
+{
+    type Target = RpcCx<ClientCxInner, Config, A>;
 
     #[inline]
     fn deref(&self) -> &Self::Target {
@@ -100,7 +113,10 @@ impl std::ops::Deref for ClientContext {
     }
 }
 
-impl std::ops::DerefMut for ClientContext {
+impl<A> std::ops::DerefMut for ClientContext<A>
+where
+    A: Addr,
+{
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
@@ -114,11 +130,18 @@ pub struct ServerCxInner {
 
 /// A context for server to pass information such as `RpcInfo` and `Config` between middleware
 /// during the rpc call lifecycle.
-pub struct ServerContext(pub(crate) RpcCx<ServerCxInner, Config>);
+///
+/// `A` is the address type of the transport the server listens on; it defaults to [`SocketAddr`],
+/// the address of the built-in socket transport, and is fixed by the listener passed to
+/// `Server::run`.
+pub struct ServerContext<A: Addr = SocketAddr>(pub(crate) RpcCx<ServerCxInner, Config, A>);
 
-newtype_impl_context!(ServerContext, Config, 0);
+newtype_impl_context!(ServerContext<A>, Config, 0);
 
-impl Default for ServerContext {
+impl<A> Default for ServerContext<A>
+where
+    A: Addr,
+{
     fn default() -> Self {
         Self(RpcCx::new(
             RpcInfo::with_role(Role::Server),
@@ -127,8 +150,11 @@ impl Default for ServerContext {
     }
 }
 
-impl std::ops::Deref for ServerContext {
-    type Target = RpcCx<ServerCxInner, Config>;
+impl<A> std::ops::Deref for ServerContext<A>
+where
+    A: Addr,
+{
+    type Target = RpcCx<ServerCxInner, Config, A>;
 
     #[inline]
     fn deref(&self) -> &Self::Target {
@@ -136,7 +162,10 @@ impl std::ops::Deref for ServerContext {
     }
 }
 
-impl std::ops::DerefMut for ServerContext {
+impl<A> std::ops::DerefMut for ServerContext<A>
+where
+    A: Addr,
+{
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0

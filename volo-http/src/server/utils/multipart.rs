@@ -37,6 +37,7 @@ use std::{error::Error, fmt};
 use http::{StatusCode, request::Parts};
 use http_body_util::BodyExt;
 use multer::Field;
+use volo::net::Addr;
 
 use crate::{
     context::ServerContext,
@@ -123,10 +124,13 @@ impl Multipart {
     }
 }
 
-impl FromRequest<crate::body::Body> for Multipart {
+impl<A> FromRequest<crate::body::Body, A> for Multipart
+where
+    A: Addr,
+{
     type Rejection = MultipartRejectionError;
     async fn from_request(
-        _: &mut ServerContext,
+        _: &mut ServerContext<A>,
         parts: Parts,
         body: crate::body::Body,
     ) -> Result<Self, Self::Rejection> {
@@ -213,7 +217,6 @@ mod multipart_tests {
 
     use motore::Service;
     use reqwest::multipart::Form;
-    use volo::net::Address;
 
     use crate::{
         Server,
@@ -229,10 +232,7 @@ mod multipart_tests {
     fn _test_compile() {
         async fn handler(_: Multipart) {}
         let app = test_helpers::to_service(handler);
-        let addr = Address::Ip(SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
-            25241,
-        ));
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 25241);
         let _server = Server::new(app).run(addr);
     }
 
@@ -243,10 +243,7 @@ mod multipart_tests {
             + Sync
             + 'static,
     {
-        let addr = Address::Ip(SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
-            port,
-        ));
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), port);
 
         tokio::spawn(Server::new(service).run(addr));
 

@@ -61,7 +61,6 @@ async fn start_multi_service_server(port: u16) -> oneshot::Sender<()> {
     let (tx, rx) = oneshot::channel::<()>();
 
     let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
-    let addr = volo::net::Address::from(addr);
 
     // Create the services using from_handler - the generated *Server types implement
     // Service<ServerContext, Bytes> for multi-service routing
@@ -137,7 +136,7 @@ async fn test_router_service_count() {
     let echo_service = volo_gen::thrift_gen::echo::EchoServiceServer::from_handler(EchoServiceImpl);
 
     // Test router creation
-    let router = Router::new();
+    let router: Router = Router::new();
     assert_eq!(router.service_count(), 0);
     assert!(!router.has_default_service());
 
@@ -257,7 +256,6 @@ async fn start_multi_service_server_multiplex(port: u16) -> oneshot::Sender<()> 
     let (tx, rx) = oneshot::channel::<()>();
 
     let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
-    let addr = volo::net::Address::from(addr);
 
     // Create the services using from_handler
     let hello_service =

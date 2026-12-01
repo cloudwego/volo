@@ -79,7 +79,7 @@ where
 impl<Cx, T, D, LB, S> Service<Cx, Request<T>> for LoadBalanceService<D, LB, S>
 where
     <Cx as Context>::Config: Sync,
-    Cx: 'static + Context + Send + Sync,
+    Cx: 'static + Context<Address = D::Address> + Send + Sync,
     D: Discover,
     LB: LoadBalance<D>,
     S: Service<Cx, Request<T>> + 'static + Send + Sync,
@@ -88,7 +88,6 @@ where
     T: Send + 'static,
 {
     type Response = S::Response;
-
     type Error = S::Error;
 
     async fn call(&self, cx: &mut Cx, req: Request<T>) -> Result<Self::Response, Self::Error> {
@@ -164,7 +163,10 @@ impl<L, DISC> LbConfig<L, DISC> {
     }
 }
 
-impl<LB, DISC> MkLbLayer for LbConfig<LB, DISC> {
+impl<LB, DISC> MkLbLayer<DISC::Address> for LbConfig<LB, DISC>
+where
+    DISC: Discover,
+{
     type Layer = LoadBalanceLayer<DISC, LB>;
 
     fn make(self) -> Self::Layer {

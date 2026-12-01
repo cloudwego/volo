@@ -4,7 +4,6 @@ use volo_http::{{
     context::ServerContext,
     http::StatusCode,
     server::{{layer::TimeoutLayer, Router, Server}},
-    Address,
 }};
 use {name}::example_router;
 
@@ -19,7 +18,6 @@ async fn main() {{
         .layer(TimeoutLayer::new(Duration::from_secs(1), timeout_handler));
 
     let addr = "[::]:8080".parse::<SocketAddr>().unwrap();
-    let addr = Address::from(addr);
 
     println!("Listening on {{addr}}");
 

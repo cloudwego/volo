@@ -3,7 +3,6 @@ use std::{convert::Infallible, net::SocketAddr};
 use async_stream::stream;
 use futures::Stream;
 use tokio::time::Duration;
-use volo::net::Address;
 use volo_http::server::{
     Server,
     response::sse::{Event, Sse},
@@ -26,7 +25,6 @@ async fn main() {
     let app = Router::new().route("/sse", get(sse_handler));
 
     let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-    let addr = Address::from(addr);
 
     println!("Server running on {}", addr);
 

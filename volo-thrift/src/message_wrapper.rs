@@ -53,7 +53,10 @@ impl EntryMessage for DummyMessage {
 
 impl<M> ThriftMessage<M> {
     #[inline]
-    pub fn mk_client_msg(cx: &ClientContext, msg: M) -> Self {
+    pub fn mk_client_msg<A>(cx: &ClientContext<A>, msg: M) -> Self
+    where
+        A: volo::net::Addr,
+    {
         let meta = MessageMeta {
             msg_type: cx.message_type,
             method: cx.rpc_info.method().clone(),
@@ -67,7 +70,10 @@ impl<M> ThriftMessage<M> {
 
     /// Server response message can only be an Ok(msg) or Err(ApplicationException).
     #[inline]
-    pub fn mk_server_resp(cx: &ServerContext, msg: Result<M, ApplicationException>) -> Self {
+    pub fn mk_server_resp<A>(cx: &ServerContext<A>, msg: Result<M, ApplicationException>) -> Self
+    where
+        A: volo::net::Addr,
+    {
         let meta = MessageMeta {
             msg_type: match msg {
                 Ok(_) => TMessageType::Reply,

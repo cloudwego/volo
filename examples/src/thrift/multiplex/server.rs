@@ -23,7 +23,6 @@ async fn main() {
     tracing::subscriber::set_global_default(subscriber).expect("setting default subscriber failed");
 
     let addr: SocketAddr = "[::]:8081".parse().unwrap();
-    let addr = volo::net::Address::from(addr);
 
     volo_gen::thrift_gen::hello::HelloServiceServer::new(S)
         .multiplex(true)

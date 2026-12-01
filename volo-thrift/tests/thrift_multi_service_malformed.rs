@@ -57,7 +57,6 @@ async fn malformed_frame_does_not_abort_router_server() {
     tokio::time::sleep(Duration::from_millis(10)).await;
 
     let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    let addr = volo::net::Address::from(addr);
 
     let hello_service =
         volo_gen::thrift_gen::hello::HelloServiceServer::from_handler(HelloServiceImpl);

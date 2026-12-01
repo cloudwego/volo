@@ -13,9 +13,18 @@ use http::{
 };
 use hyper::client::conn;
 use hyper_util::rt::TokioIo;
-use motore::{make::MakeConnection, service::Service};
-use volo::{context::Context, net::Address};
+use motore::service::{Service, UnaryService};
+use tokio::io::{AsyncRead, AsyncWrite};
+use volo::{
+    context::Context,
+    net::{
+        Addr,
+        dial::{DefaultMakeTransport, MakeTransport},
+    },
+};
 
+#[cfg(feature = "http2")]
+use super::connector::HttpIo;
 use super::{
     connector::{HttpMakeConnection, PeerInfo},
     pool::{self, Connecting, Pool, Poolable, Pooled, Reservation},
@@ -67,33 +76,39 @@ impl ClientTransportConfig {
 
 /// Transport service of HTTP Client.
 ///
-/// This service will connect to the [`Address`] of callee's [`Endpoint`] in [`ClientContext`], then
-/// send a [`Request`] to the destination server, and return a [`Response`] the server response.
+/// This service will connect to the address of callee's [`Endpoint`] in [`ClientContext`] with the
+/// client's [`MakeTransport`] `MkT`, then send a [`Request`] to the destination server, and return
+/// a [`Response`] the server response.
 ///
 /// [`Endpoint`]: volo::context::Endpoint
 /// [`Request`]: http::request::Request
 /// [`Response`]: http::response::Response
-pub struct ClientTransport<B = Body> {
+pub struct ClientTransport<B = Body, MkT: MakeTransport = DefaultMakeTransport> {
     #[cfg(feature = "http1")]
     h1_client: conn::http1::Builder,
     #[cfg(feature = "http2")]
     h2_client: conn::http2::Builder<hyper_util::rt::TokioExecutor>,
     config: ClientTransportConfig,
-    connector: HttpMakeConnection,
-    pool: Pool<PoolKey, HttpConnection<B>>,
+    connector: HttpMakeConnection<MkT>,
+    pool: Pool<PoolKey<MkT::Address>, HttpConnection<B>>,
 }
 
 #[cfg(feature = "__tls")]
-type PoolKey = (Scheme, Address, Option<faststr::FastStr>);
+type PoolKey<A> = (Scheme, A, Option<faststr::FastStr>);
 
 #[cfg(not(feature = "__tls"))]
-type PoolKey = (Scheme, Address);
+type PoolKey<A> = (Scheme, A);
 
-impl<B> ClientTransport<B> {
+impl<B, MkT> ClientTransport<B, MkT>
+where
+    MkT: MakeTransport,
+    MkT::Conn: AsyncRead + AsyncWrite + Unpin,
+{
     pub(crate) fn new(
         http_config: ClientConfig,
         transport_config: ClientTransportConfig,
         pool_config: pool::Config,
+        make_transport: MkT,
         #[cfg(feature = "__tls")] tls_connector: Option<volo::net::tls::TlsConnector>,
     ) -> Self {
         #[cfg(feature = "http1")]
@@ -101,7 +116,7 @@ impl<B> ClientTransport<B> {
         #[cfg(feature = "http2")]
         let h2_client = super::http2::client(&http_config.h2);
 
-        let builder = HttpMakeConnection::builder(&transport_config);
+        let builder = HttpMakeConnection::builder(&transport_config, make_transport);
         #[cfg(feature = "__tls")]
         let builder = match tls_connector {
             Some(connector) => builder.with_tls_connector(connector),
@@ -123,8 +138,8 @@ impl<B> ClientTransport<B> {
     fn connect_to(
         &self,
         ver: pool::Ver,
-        peer: PeerInfo,
-    ) -> impl Started<Output = Result<Pooled<PoolKey, HttpConnection<B>>>> + Send + 'static
+        peer: PeerInfo<MkT::Address>,
+    ) -> impl Started<Output = Result<Pooled<PoolKey<MkT::Address>, HttpConnection<B>>>> + Send + 'static
     where
         B: http_body::Body + Unpin + Send + 'static,
         B::Data: Send,
@@ -160,8 +175,8 @@ impl<B> ClientTransport<B> {
     async fn pooled_connect(
         &self,
         ver: Version,
-        peer: PeerInfo,
-    ) -> Result<Pooled<PoolKey, HttpConnection<B>>>
+        peer: PeerInfo<MkT::Address>,
+    ) -> Result<Pooled<PoolKey<MkT::Address>, HttpConnection<B>>>
     where
         B: http_body::Body + Unpin + Send + 'static,
         B::Data: Send,
@@ -214,7 +229,10 @@ impl<B> ClientTransport<B> {
     }
 }
 
-fn pool_key(peer: &PeerInfo) -> PoolKey {
+fn pool_key<A>(peer: &PeerInfo<A>) -> PoolKey<A>
+where
+    A: Addr,
+{
     (
         peer.scheme.clone(),
         peer.address.clone(),
@@ -223,24 +241,26 @@ fn pool_key(peer: &PeerInfo) -> PoolKey {
     )
 }
 
-async fn connect_impl<B>(
+async fn connect_impl<B, MkT>(
     _ver: pool::Ver,
-    peer: PeerInfo,
-    connector: HttpMakeConnection,
-    pool: Pool<PoolKey, HttpConnection<B>>,
-    connecting: Connecting<PoolKey, HttpConnection<B>>,
+    peer: PeerInfo<MkT::Address>,
+    connector: HttpMakeConnection<MkT>,
+    pool: Pool<PoolKey<MkT::Address>, HttpConnection<B>>,
+    connecting: Connecting<PoolKey<MkT::Address>, HttpConnection<B>>,
     #[cfg(feature = "http1")] h1_client: conn::http1::Builder,
     #[cfg(feature = "http2")] h2_client: conn::http2::Builder<hyper_util::rt::TokioExecutor>,
-) -> Result<Pooled<PoolKey, HttpConnection<B>>>
+) -> Result<Pooled<PoolKey<MkT::Address>, HttpConnection<B>>>
 where
     B: http_body::Body + Unpin + Send + 'static,
     B::Data: Send,
     B::Error: Into<BoxError> + 'static,
+    MkT: MakeTransport,
+    MkT::Conn: AsyncRead + AsyncWrite + Unpin,
 {
     #[cfg(feature = "http1")]
     let key = pool_key(&peer);
 
-    let conn = match connector.make_connection(peer).await {
+    let conn = match connector.call(peer).await {
         Ok(conn) => conn,
         Err(err) => {
             tracing::warn!("[Volo-HTTP] failed to make connection: {err}");
@@ -303,9 +323,17 @@ where
 }
 
 #[cfg(feature = "http2")]
-fn conn_use_h2(ver: pool::Ver, _conn: &volo::net::conn::Conn) -> bool {
+fn conn_use_h2<C>(ver: pool::Ver, _conn: &HttpIo<C>) -> bool
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+{
     #[cfg(feature = "__tls")]
-    let use_h2 = match _conn.stream.negotiated_alpn().as_deref() {
+    let negotiated_alpn = match _conn {
+        volo::net::Either::Left(tls) => tls.negotiated_alpn(),
+        volo::net::Either::Right(_) => None,
+    };
+    #[cfg(feature = "__tls")]
+    let use_h2 = match negotiated_alpn.as_deref() {
         Some(alpn) => {
             // ALPN negotiated to use H2
             if alpn == b"h2" {
@@ -324,18 +352,20 @@ fn conn_use_h2(ver: pool::Ver, _conn: &volo::net::conn::Conn) -> bool {
     use_h2 && (ver == pool::Ver::Http2 || cfg!(not(feature = "http1")))
 }
 
-impl<B> Service<ClientContext, Request<B>> for ClientTransport<B>
+impl<B, MkT> Service<ClientContext<MkT::Address>, Request<B>> for ClientTransport<B, MkT>
 where
     B: http_body::Body + Unpin + Send + 'static,
     B::Data: Send,
     B::Error: Into<Box<dyn Error + Send + Sync>> + 'static,
+    MkT: MakeTransport,
+    MkT::Conn: AsyncRead + AsyncWrite + Unpin,
 {
     type Response = Response;
     type Error = ClientError;
 
     async fn call(
         &self,
-        cx: &mut ClientContext,
+        cx: &mut ClientContext<MkT::Address>,
         mut req: Request<B>,
     ) -> Result<Self::Response, Self::Error> {
         rewrite_uri(cx, &mut req);
@@ -475,26 +505,27 @@ impl<B> H1Lease<B> {
 
 #[cfg(feature = "http1")]
 #[pin_project::pin_project]
-struct ManagedH1Connection<I, B>
+struct ManagedH1Connection<I, B, A: Addr>
 where
-    I: hyper::rt::Read + hyper::rt::Write,
     B: http_body::Body + Send + 'static,
+    I: hyper::rt::Read + hyper::rt::Write,
 {
     #[pin]
     connection: conn::http1::Connection<I, B>,
     return_rx: tokio::sync::mpsc::UnboundedReceiver<H1Returned<B>>,
     waiting: Option<H1Returned<B>>,
-    returner: pool::PoolReturn<PoolKey, HttpConnection<B>>,
-    key: PoolKey,
+    returner: pool::PoolReturn<PoolKey<A>, HttpConnection<B>>,
+    key: PoolKey<A>,
 }
 
 #[cfg(feature = "http1")]
-impl<I, B> Future for ManagedH1Connection<I, B>
+impl<I, B, A> Future for ManagedH1Connection<I, B, A>
 where
     I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
     B: http_body::Body + Unpin + Send + 'static,
     B::Data: Send,
     B::Error: Into<BoxError> + 'static,
+    A: Addr,
 {
     type Output = ();
 
@@ -670,7 +701,10 @@ fn gen_authority<B>(req: &Request<B>) -> Authority {
 //
 // 2. For http2 request, hyper will ignore `Host` in `HeaderMap` and take authority as its `Host` in
 //    HEADERS frame. So we must take our `Host` and set it as authority of `Uri`.
-fn rewrite_uri<B>(cx: &ClientContext, req: &mut Request<B>) {
+fn rewrite_uri<A, B>(cx: &ClientContext<A>, req: &mut Request<B>)
+where
+    A: Addr,
+{
     if req.version() != Version::HTTP_2 {
         return;
     }
@@ -704,15 +738,14 @@ mod h1_connection_reuse_tests {
         sync::{mpsc, oneshot},
         time::timeout,
     };
-    use volo::net::Address;
 
     use super::{H1Lease, HttpConnection, ManagedH1Connection, PoolKey, pool};
     use crate::body::BodyConversion;
 
-    fn pool_key() -> PoolKey {
+    fn pool_key() -> PoolKey<SocketAddr> {
         (
             Scheme::HTTP,
-            Address::Ip(SocketAddr::from((Ipv4Addr::LOCALHOST, 80))),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 80)),
             #[cfg(feature = "__tls")]
             None,
         )

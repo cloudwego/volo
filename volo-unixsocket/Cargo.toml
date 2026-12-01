@@ -1,0 +1,36 @@
+[package]
+name = "volo-unixsocket"
+version = "0.1.0"
+edition.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Unix domain socket transport for volo."
+documentation = "https://docs.rs/volo-unixsocket"
+readme = "README.md"
+categories = ["asynchronous", "network-programming"]
+keywords = ["async", "rpc", "unix", "socket"]
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[package.metadata.docs.rs]
+rustdoc-args = ["--cfg", "docsrs"]
+
+[badges]
+maintenance = { status = "actively-developed" }
+
+[dependencies]
+volo = { version = "0.12.5", path = "../volo" }
+
+tokio = { workspace = true, features = ["net", "time", "io-util"] }
+tracing.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+metainfo.workspace = true
+motore.workspace = true
+pilota.workspace = true
+tokio = { workspace = true, features = ["full"] }
+volo-thrift = { path = "../volo-thrift" }

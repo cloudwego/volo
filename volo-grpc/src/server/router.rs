@@ -1,12 +1,13 @@
 use std::{
     fmt,
+    net::SocketAddr,
     sync::atomic::{AtomicU32, Ordering},
 };
 
 use http_body::Body as HttpBody;
 use motore::{BoxCloneService, Service};
 use rustc_hash::FxHashMap;
-use volo::Unwrap;
+use volo::{Unwrap, net::Addr};
 
 use super::NamedService;
 use crate::{Request, Response, Status, body::BoxBody, context::ServerContext};
@@ -26,14 +27,24 @@ impl RouteId {
     }
 }
 
-#[derive(Default)]
-pub struct Router<B = BoxBody> {
-    routes:
-        FxHashMap<RouteId, BoxCloneService<ServerContext, Request<B>, Response<BoxBody>, Status>>,
+/// Routes requests to the services added with [`add_service`](Self::add_service) by their
+/// service name.
+///
+/// `A` is the address type of the server's contexts; it defaults to [`SocketAddr`], the address
+/// of the built-in socket transport.
+pub struct Router<B = BoxBody, A: Addr = SocketAddr> {
+    #[allow(clippy::type_complexity)]
+    routes: FxHashMap<
+        RouteId,
+        BoxCloneService<ServerContext<A>, Request<B>, Response<BoxBody>, Status>,
+    >,
     node: matchit::Router<RouteId>,
 }
 
-impl<B> Clone for Router<B> {
+impl<B, A> Clone for Router<B, A>
+where
+    A: Addr,
+{
     fn clone(&self) -> Self {
         Self {
             routes: self.routes.clone(),
@@ -42,9 +53,20 @@ impl<B> Clone for Router<B> {
     }
 }
 
-impl<B> Router<B>
+impl<B, A> Default for Router<B, A>
 where
     B: HttpBody + 'static,
+    A: Addr,
+{
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<B, A> Router<B, A>
+where
+    B: HttpBody + 'static,
+    A: Addr,
 {
     pub fn new() -> Self {
         Self {
@@ -55,7 +77,7 @@ where
 
     pub fn add_service<S>(mut self, service: S) -> Self
     where
-        S: Service<ServerContext, Request<B>, Response = Response<BoxBody>, Error = Status>
+        S: Service<ServerContext<A>, Request<B>, Response = Response<BoxBody>, Error = Status>
             + NamedService
             + Clone
             + Send
@@ -87,16 +109,17 @@ where
     }
 }
 
-impl<B> Service<ServerContext, Request<B>> for Router<B>
+impl<B, A> Service<ServerContext<A>, Request<B>> for Router<B, A>
 where
     B: HttpBody + Send,
+    A: Addr,
 {
     type Response = Response<BoxBody>;
     type Error = Status;
 
     async fn call(
         &self,
-        cx: &mut ServerContext,
+        cx: &mut ServerContext<A>,
         req: Request<B>,
     ) -> Result<Self::Response, Self::Error> {
         let path = cx.rpc_info.method();
@@ -111,7 +134,10 @@ where
     }
 }
 
-impl<B> fmt::Debug for Router<B> {
+impl<B, A> fmt::Debug for Router<B, A>
+where
+    A: Addr,
+{
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Router")
             .field("routes", &self.routes)

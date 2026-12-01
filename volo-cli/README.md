@@ -18,21 +18,22 @@ $ cargo install volo-cli
 
 ## Usage
 
-```
-USAGE:
-    volo [OPTIONS] <SUBCOMMAND>
+```text
+Usage: volo [OPTIONS] <COMMAND>
 
-OPTIONS:
-    -h, --help       Print help information
-    -v, --verbose    Turn on the verbose mode.
-    -V, --version    Print version information
+Commands:
+  init     init your thrift or grpc project
+  repo     manage your repo
+  idl      manage your idl
+  migrate  migrate your config from old version
+  http     manage your http project
+  help     Print this message or the help of the given subcommand(s)
 
-SUBCOMMANDS:
-    help    Print this message or the help of the given subcommand(s)
-    idl     manage your idl
-    init    init your project
-    repo    manage your repo
-    migrate auto migrate from the previous config to the latest one
+Options:
+  -v, --verbose...               Turn on the verbose mode.
+  -n, --entry-name <ENTRY_NAME>  The entry name, defaults to 'default'. [default: default]
+  -h, --help                     Print help
+  -V, --version                  Print version
 ```
 
 For more detailed examples, you can check the documentation (TODO).

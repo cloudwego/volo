@@ -5,7 +5,7 @@ use http::{
     uri::{PathAndQuery, Uri},
 };
 use motore::{layer::Layer, service::Service};
-use volo::{client::Apply, context::Context};
+use volo::{client::Apply, context::Context, net::Addr};
 
 use crate::{
     body::Body,
@@ -27,11 +27,13 @@ const DEFAULT_MAX_REDIRECTS: usize = 10;
 /// The predicate is checked before the initial request and before every follow-up redirect hop.
 /// If it returns `false` for the initial request, the layer directly passes the request to the
 /// inner service without cloning the request head for replay.
-pub trait RedirectPredicate: Clone + Send + Sync + 'static {
+///
+/// `A` is the address type of the client's transport; it defaults to [`std::net::SocketAddr`].
+pub trait RedirectPredicate<A: Addr = std::net::SocketAddr>: Clone + Send + Sync + 'static {
     /// Return `true` if redirects should be followed for this request target and request head.
     fn should_follow(
         &self,
-        target: &Target,
+        target: &Target<A>,
         method: &Method,
         uri: &Uri,
         headers: &HeaderMap,
@@ -42,19 +44,23 @@ pub trait RedirectPredicate: Clone + Send + Sync + 'static {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AlwaysRedirect;
 
-impl RedirectPredicate for AlwaysRedirect {
-    fn should_follow(&self, _: &Target, _: &Method, _: &Uri, _: &HeaderMap) -> bool {
+impl<A> RedirectPredicate<A> for AlwaysRedirect
+where
+    A: Addr,
+{
+    fn should_follow(&self, _: &Target<A>, _: &Method, _: &Uri, _: &HeaderMap) -> bool {
         true
     }
 }
 
-impl<F> RedirectPredicate for F
+impl<F, A> RedirectPredicate<A> for F
 where
-    F: Fn(&Target, &Method, &Uri, &HeaderMap) -> bool + Clone + Send + Sync + 'static,
+    F: Fn(&Target<A>, &Method, &Uri, &HeaderMap) -> bool + Clone + Send + Sync + 'static,
+    A: Addr,
 {
     fn should_follow(
         &self,
-        target: &Target,
+        target: &Target<A>,
         method: &Method,
         uri: &Uri,
         headers: &HeaderMap,
@@ -104,10 +110,7 @@ impl<P> FollowRedirect<P> {
     /// head for possible redirect replay. The predicate is also checked before each follow-up hop;
     /// if a redirect points to a target the predicate rejects, the redirect response is returned
     /// as-is.
-    pub fn when<Next>(self, predicate: Next) -> FollowRedirect<Next>
-    where
-        Next: RedirectPredicate,
-    {
+    pub fn when<Next>(self, predicate: Next) -> FollowRedirect<Next> {
         FollowRedirect {
             max_redirects: self.max_redirects,
             predicate,
@@ -126,10 +129,7 @@ impl Default for FollowRedirect<AlwaysRedirect> {
     }
 }
 
-impl<S, P> Layer<S> for FollowRedirect<P>
-where
-    P: RedirectPredicate,
-{
+impl<S, P> Layer<S> for FollowRedirect<P> {
     type Service = FollowRedirectService<S, P>;
 
     fn layer(self, inner: S) -> Self::Service {
@@ -150,18 +150,19 @@ pub struct FollowRedirectService<S, P = AlwaysRedirect> {
     predicate: P,
 }
 
-impl<S, P, B, RespBody> Service<ClientContext, Request<B>> for FollowRedirectService<S, P>
+impl<S, P, B, RespBody, A> Service<ClientContext<A>, Request<B>> for FollowRedirectService<S, P>
 where
-    P: RedirectPredicate,
-    B: Into<Body> + Send,
-    S: Service<ClientContext, Request<Body>, Response = Response<RespBody>, Error = ClientError>
+    S: Service<ClientContext<A>, Request<Body>, Response = Response<RespBody>, Error = ClientError>
         + Send
         + Sync,
+    P: RedirectPredicate<A>,
+    B: Into<Body> + Send,
+    A: Addr,
 {
     type Response = Response<RespBody>;
     type Error = ClientError;
 
-    async fn call(&self, cx: &mut ClientContext, req: Request<B>) -> Result<Self::Response> {
+    async fn call(&self, cx: &mut ClientContext<A>, req: Request<B>) -> Result<Self::Response> {
         // Fast path: when redirects are disabled or the predicate rejects the initial request,
         // pass it straight through without cloning the request head for possible replay.
         if self.max_redirects == 0
@@ -240,12 +241,18 @@ where
     }
 }
 
-fn update_target(cx: &mut ClientContext, target: Target) -> Result<()> {
+fn update_target<A>(cx: &mut ClientContext<A>, target: Target<A>) -> Result<()>
+where
+    A: Addr,
+{
     cx.rpc_info_mut().callee_mut().clear();
     target.apply(cx)
 }
 
-fn update_host(parts: &mut Parts, target: &Target) {
+fn update_host<A>(parts: &mut Parts, target: &Target<A>)
+where
+    A: Addr,
+{
     if parts.headers.contains_key(HOST) {
         parts.headers.remove(HOST);
         if let Some(host) = super::header::gen_host(target) {
@@ -254,18 +261,23 @@ fn update_host(parts: &mut Parts, target: &Target) {
     }
 }
 
-fn remove_sensitive_headers_on_origin_change(
+fn remove_sensitive_headers_on_origin_change<A>(
     parts: &mut Parts,
-    old_target: &Target,
-    new_target: &Target,
-) {
+    old_target: &Target<A>,
+    new_target: &Target<A>,
+) where
+    A: Addr,
+{
     if origin_changed(old_target, new_target) {
         parts.headers.remove(AUTHORIZATION);
         parts.headers.remove(COOKIE);
     }
 }
 
-fn origin_changed(old_target: &Target, new_target: &Target) -> bool {
+fn origin_changed<A>(old_target: &Target<A>, new_target: &Target<A>) -> bool
+where
+    A: Addr,
+{
     match (old_target.remote_ref(), new_target.remote_ref()) {
         (Some(old), Some(new)) => {
             old.scheme != new.scheme
@@ -313,11 +325,14 @@ fn should_change_to_get(status: StatusCode, method: &Method) -> bool {
     }
 }
 
-fn resolve_redirect(
-    target: &Target,
+fn resolve_redirect<A>(
+    target: &Target<A>,
     current_uri: &Uri,
     location: &HeaderValue,
-) -> Option<(Target, Uri)> {
+) -> Option<(Target<A>, Uri)>
+where
+    A: Addr,
+{
     let location = location.to_str().ok()?;
     let base = url::Url::parse(&format!("{target}{current_uri}")).ok()?;
     let resolved = base.join(location).ok()?;

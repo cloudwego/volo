@@ -10,7 +10,7 @@ use std::{
 
 use faststr::FastStr;
 use http::uri::{Scheme, Uri};
-use volo::{client::Apply, context::Context, net::Address};
+use volo::{client::Apply, context::Context, net::Addr};
 
 use super::utils::{get_default_port, is_default_port};
 use crate::{
@@ -24,31 +24,42 @@ use crate::{
 };
 
 /// HTTP target server descriptor
-#[derive(Clone, Debug, Default)]
-pub enum Target {
-    #[default]
+///
+/// `A` is the address type of the client's transport; it defaults to [`SocketAddr`], the address
+/// of the built-in TCP transport.
+#[derive(Clone, Debug)]
+pub enum Target<A: Addr = SocketAddr> {
     /// No target specified
     None,
     /// Remote target, supports service name (domain name by default) or ip address
     Remote(RemoteTarget),
-    /// Local target, usually using a unix domain socket.
-    #[cfg(target_family = "unix")]
-    Local(std::os::unix::net::SocketAddr),
+    /// A transport address used as it is, such as a Unix domain socket of `volo-unixsocket`.
+    ///
+    /// The request is sent over plain HTTP to exactly this address; it has no scheme, host name or
+    /// port of its own.
+    Address(A),
 }
 
-impl fmt::Display for Target {
+// Not derived: the derive would bound `A: Default`, which a socket address is not.
+#[allow(clippy::derivable_impls)]
+impl<A> Default for Target<A>
+where
+    A: Addr,
+{
+    fn default() -> Self {
+        Self::None
+    }
+}
+
+impl<A> fmt::Display for Target<A>
+where
+    A: Addr,
+{
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Target::None => f.write_str("none"),
             Target::Remote(rt) => write!(f, "{rt}"),
-            #[cfg(target_family = "unix")]
-            Target::Local(sa) => {
-                if let Some(path) = sa.as_pathname().and_then(std::path::Path::to_str) {
-                    f.write_str(path)
-                } else {
-                    f.write_str("[unnamed]")
-                }
-            }
+            Target::Address(addr) => write!(f, "{addr}"),
         }
     }
 }
@@ -73,6 +84,24 @@ impl fmt::Display for RemoteTarget {
             write!(f, ":{}", self.port)?;
         }
         Ok(())
+    }
+}
+
+impl RemoteTarget {
+    /// Create a [`RemoteTarget`] from a [`Uri`]: its scheme (HTTP when absent), host and port.
+    pub fn from_uri(uri: &Uri) -> Result<Self> {
+        let scheme = uri.scheme().cloned().unwrap_or(Scheme::HTTP);
+        check_scheme(&scheme)?;
+        let host = uri.host().ok_or_else(no_address)?;
+        let port = match uri.port_u16() {
+            Some(p) => p,
+            None => get_default_port(&scheme),
+        };
+        let host = match host.parse::<IpAddr>() {
+            Ok(ip) => RemoteHost::Ip(ip),
+            Err(_) => RemoteHost::Name(FastStr::from_string(host.to_owned())),
+        };
+        Ok(Self { scheme, host, port })
     }
 }
 
@@ -117,7 +146,10 @@ fn check_scheme(scheme: &Scheme) -> Result<()> {
     Err(bad_scheme(scheme.clone()))
 }
 
-impl Target {
+impl<A> Target<A>
+where
+    A: Addr,
+{
     /// Create a [`Target`] by a scheme, host and port without checking scheme
     ///
     /// # Safety
@@ -192,23 +224,7 @@ impl Target {
 
     /// Create a [`Target`] from [`Uri`]
     pub fn from_uri(uri: &Uri) -> Result<Self> {
-        let scheme = uri.scheme().cloned().unwrap_or(Scheme::HTTP);
-        check_scheme(&scheme)?;
-        let host = uri.host().ok_or_else(no_address)?;
-        let port = match uri.port_u16() {
-            Some(p) => p,
-            None => get_default_port(&scheme),
-        };
-
-        // SAFETY: we've checked scheme
-        Ok(unsafe {
-            match host.parse::<IpAddr>() {
-                Ok(ip) => Self::new_addr_unchecked(scheme, ip, port),
-                Err(_) => {
-                    Self::new_host_unchecked(scheme, FastStr::from_string(host.to_owned()), port)
-                }
-            }
-        })
+        RemoteTarget::from_uri(uri).map(Self::Remote)
     }
 
     /// Set a new scheme to the [`Target`]
@@ -219,7 +235,9 @@ impl Target {
         let rt = match self.remote_mut() {
             Some(rt) => rt,
             None => {
-                tracing::warn!("[Volo-HTTP] set scheme to an empty target or uds is invalid");
+                tracing::warn!(
+                    "[Volo-HTTP] set scheme to an empty target or a transport address is invalid"
+                );
                 return Err(scheme_unavailable());
             }
         };
@@ -236,7 +254,9 @@ impl Target {
         let rt = match self.remote_mut() {
             Some(rt) => rt,
             None => {
-                tracing::warn!("[Volo-HTTP] set port to an empty target or uds is invalid");
+                tracing::warn!(
+                    "[Volo-HTTP] set port to an empty target or a transport address is invalid"
+                );
                 return Err(port_unavailable());
             }
         };
@@ -285,11 +305,10 @@ impl Target {
         None
     }
 
-    /// Return the unix socket address if the [`Target`] is it.
-    #[cfg(target_family = "unix")]
-    pub fn unix_socket_addr(&self) -> Option<&std::os::unix::net::SocketAddr> {
-        if let Self::Local(sa) = &self {
-            Some(sa)
+    /// Return the transport address if the [`Target`] is [`Target::Address`].
+    pub fn address(&self) -> Option<&A> {
+        if let Self::Address(addr) = &self {
+            Some(addr)
         } else {
             None
         }
@@ -314,18 +333,15 @@ impl Target {
     }
 }
 
-impl From<Address> for Target {
-    fn from(value: Address) -> Self {
-        match value {
-            Address::Ip(sa) => {
-                // SAFETY: HTTP is always valid
-                unsafe { Target::new_addr_unchecked(Scheme::HTTP, sa.ip(), sa.port()) }
-            }
-            #[cfg(target_family = "unix")]
-            Address::Unix(uds) => Target::Local(uds),
-            #[allow(unreachable_patterns)]
-            _ => unimplemented!("unsupported type of address"),
-        }
+/// A socket address is a remote target over plain HTTP, whatever the client's address type: its
+/// scheme and port can still be changed.
+impl<A> From<SocketAddr> for Target<A>
+where
+    A: Addr,
+{
+    fn from(sa: SocketAddr) -> Self {
+        // SAFETY: HTTP is always valid
+        unsafe { Target::new_addr_unchecked(Scheme::HTTP, sa.ip(), sa.port()) }
     }
 }
 
@@ -338,17 +354,23 @@ fn ipv6_strip_brackets(src: FastStr) -> FastStr {
     }
 }
 
-impl Apply<ClientContext> for Target {
+impl<A> Apply<ClientContext<A>> for Target<A>
+where
+    A: Addr,
+{
     type Error = ClientError;
 
-    fn apply(self, cx: &mut ClientContext) -> std::prelude::v1::Result<(), Self::Error> {
+    fn apply(self, cx: &mut ClientContext<A>) -> std::prelude::v1::Result<(), Self::Error> {
         self.apply_and_replace(cx)?;
         Ok(())
     }
 }
 
-impl Target {
-    pub(crate) fn apply_and_replace(self, cx: &mut ClientContext) -> Result<Target> {
+impl<A> Target<A>
+where
+    A: Addr,
+{
+    pub(crate) fn apply_and_replace(self, cx: &mut ClientContext<A>) -> Result<Target<A>> {
         match &self {
             Self::Remote(rt) => {
                 match &rt.host {
@@ -356,7 +378,15 @@ impl Target {
                         let sa = SocketAddr::new(*ip, rt.port);
                         let callee = cx.rpc_info_mut().callee_mut();
                         callee.set_service_name(FastStr::from_string(format!("{}", sa.ip())));
-                        callee.set_address(Address::Ip(sa));
+                        // Since the context is generic over the address type, a socket address is
+                        // only an address of it when the transport dials socket addresses.
+                        // Otherwise the address stays unset and service discovery resolves the
+                        // service name, which is the IP address, into the client's address type;
+                        // like a host name, it needs the port to do so.
+                        match crate::utils::address_from_socket_addr::<A>(sa) {
+                            Some(addr) => callee.set_address(addr),
+                            None => callee.insert(Port(rt.port)),
+                        }
                     }
                     RemoteHost::Name(host) => {
                         let port = rt.port;
@@ -369,11 +399,10 @@ impl Target {
                     }
                 }
             }
-            #[cfg(target_family = "unix")]
-            Self::Local(uds) => {
+            Self::Address(addr) => {
                 let callee = cx.rpc_info_mut().callee_mut();
-                callee.set_address(Address::Unix(uds.clone()));
-                callee.set_service_name(FastStr::from_static_str("unix-domain-socket"));
+                callee.set_address(addr.clone());
+                callee.set_service_name(FastStr::from_string(addr.to_string()));
             }
             Self::None => {}
         }
@@ -384,9 +413,56 @@ impl Target {
 
 #[cfg(test)]
 mod target_tests {
-    use faststr::FastStr;
+    use std::net::SocketAddr;
 
-    use super::ipv6_strip_brackets;
+    use faststr::FastStr;
+    use volo::{client::Apply, context::Context};
+
+    use super::{Target, ipv6_strip_brackets};
+    use crate::{client::dns::Port, context::ClientContext};
+
+    /// An address type other than `SocketAddr` that a socket address converts into, such as the
+    /// composed address of a client that reaches another transport next to TCP.
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    struct Wrapped(SocketAddr);
+
+    impl std::fmt::Display for Wrapped {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            self.0.fmt(f)
+        }
+    }
+
+    impl From<SocketAddr> for Wrapped {
+        fn from(sa: SocketAddr) -> Self {
+            Self(sa)
+        }
+    }
+
+    /// A remote target with an IP host sets the address directly on a client over socket
+    /// addresses.
+    #[test]
+    fn remote_ip_sets_socket_address() {
+        let sa: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let mut cx = ClientContext::<SocketAddr>::new();
+        Target::<SocketAddr>::from(sa).apply(&mut cx).unwrap();
+        let callee = cx.rpc_info().callee();
+        assert_eq!(callee.address(), Some(sa));
+        assert_eq!(callee.service_name(), "127.0.0.1");
+        assert!(callee.get::<Port>().is_none());
+    }
+
+    /// On a client over another address type, the IP becomes the service name and the port is
+    /// kept for service discovery to build the address, as for a host name.
+    #[test]
+    fn remote_ip_keeps_port_for_discovery_on_other_address_types() {
+        let sa: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let mut cx = ClientContext::<Wrapped>::new();
+        Target::<Wrapped>::from(sa).apply(&mut cx).unwrap();
+        let callee = cx.rpc_info().callee();
+        assert_eq!(callee.address(), None);
+        assert_eq!(callee.service_name(), "127.0.0.1");
+        assert_eq!(callee.get::<Port>().map(|port| port.0), Some(8080));
+    }
 
     #[test]
     fn ipv6_strip_test() {

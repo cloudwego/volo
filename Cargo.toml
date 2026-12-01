@@ -6,7 +6,9 @@ members = [
   "volo-grpc",
   "volo-http",
   "volo-macros",
+  "volo-shmipc",
   "volo-thrift",
+  "volo-unixsocket",
 
   "examples",
   "examples/volo-gen",

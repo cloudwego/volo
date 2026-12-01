@@ -1,18 +1,28 @@
 use std::{
     io,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
 };
 
+use futures::TryStreamExt;
 use pin_project::pin_project;
 use shmipc::{compact::StreamExt, stream};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, Interest, Ready};
+use volo::net::{
+    conn::Connection,
+    ext::AsyncExt,
+    incoming::{Incoming, MakeIncoming},
+};
 
-use super::addr::Address;
+use super::{READ_BUFFER_CAPACITY, ShmipcHelper, addr::Address, helpers::Lifecycle};
 
+/// A shmipc stream: one request/response exchange at a time over a pooled session stream.
 pub struct Stream {
     inner: StreamExt,
-    addr: super::addr::Address,
+    addr: Address,
+    /// Shared with the halves and every handle; closes the stream if it is dropped unfinished.
+    lifecycle: Arc<Lifecycle>,
 }
 
 #[pin_project]
@@ -32,13 +42,14 @@ impl Stream {
         let session_id = inner.session_id();
         let stream_id = inner.stream_id();
         Self {
+            lifecycle: Arc::new(Lifecycle::new(inner.clone())),
             inner: StreamExt::new(inner),
-            addr: super::addr::Address::Client(session_id, stream_id),
+            addr: Address::Client(session_id, stream_id),
         }
     }
 
-    pub fn helper(&self) -> super::ShmipcHelper {
-        super::ShmipcHelper::new(Box::new(self.inner.inner().clone()))
+    pub fn helper(&self) -> ShmipcHelper {
+        ShmipcHelper::new(self.lifecycle.clone())
     }
 
     fn dup(self) -> (Self, Self) {
@@ -46,10 +57,12 @@ impl Stream {
         let rh = Self {
             inner: StreamExt::new(raw_stream.clone()),
             addr: self.addr.clone(),
+            lifecycle: self.lifecycle.clone(),
         };
         let wh = Self {
             inner: StreamExt::new(raw_stream),
             addr: self.addr,
+            lifecycle: self.lifecycle,
         };
         (rh, wh)
     }
@@ -59,7 +72,7 @@ impl Stream {
         (ReadHalf::new(rh), WriteHalf::new(wh))
     }
 
-    pub fn peer_addr(&self) -> super::addr::Address {
+    pub fn peer_addr(&self) -> Address {
         self.addr.clone()
     }
 }
@@ -71,8 +84,8 @@ impl ReadHalf {
         }
     }
 
-    pub fn helper(&self) -> super::ShmipcHelper {
-        super::ShmipcHelper::new(Box::new(self.inner.inner.inner().clone()))
+    pub fn helper(&self) -> ShmipcHelper {
+        self.inner.helper()
     }
 }
 
@@ -83,8 +96,8 @@ impl WriteHalf {
         }
     }
 
-    pub fn helper(&self) -> super::ShmipcHelper {
-        super::ShmipcHelper::new(Box::new(self.inner.inner.inner().clone()))
+    pub fn helper(&self) -> ShmipcHelper {
+        self.inner.helper()
     }
 }
 
@@ -94,7 +107,13 @@ impl AsyncRead for Stream {
         cx: &mut Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        AsyncRead::poll_read(Pin::new(&mut self.get_mut().inner), cx, buf)
+        match AsyncRead::poll_read(Pin::new(&mut self.get_mut().inner), cx, buf) {
+            // shmipc reports its end of stream as an error. Present it as the end of a byte
+            // stream, the way every `AsyncRead` does; a truncated frame still fails, because the
+            // reader asks for more bytes and gets none.
+            Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof => Poll::Ready(Ok(())),
+            other => other,
+        }
     }
 }
 
@@ -141,6 +160,78 @@ impl AsyncWrite for WriteHalf {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
         AsyncWrite::poll_shutdown(self.project().inner, cx)
+    }
+}
+
+fn ready_unsupported() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "AsyncExt::ready is not supported for shmipc connection",
+    )
+}
+
+impl AsyncExt for Stream {
+    type Handle = ShmipcHelper;
+
+    async fn ready(&self, _interest: Interest) -> io::Result<Ready> {
+        Err(ready_unsupported())
+    }
+
+    #[inline]
+    fn handle(&self) -> Self::Handle {
+        self.helper()
+    }
+
+    #[inline]
+    fn read_buffer_hint(&self) -> Option<usize> {
+        Some(READ_BUFFER_CAPACITY)
+    }
+}
+
+impl AsyncExt for ReadHalf {
+    type Handle = ShmipcHelper;
+
+    async fn ready(&self, _interest: Interest) -> io::Result<Ready> {
+        Err(ready_unsupported())
+    }
+
+    #[inline]
+    fn handle(&self) -> Self::Handle {
+        self.helper()
+    }
+
+    #[inline]
+    fn read_buffer_hint(&self) -> Option<usize> {
+        Some(READ_BUFFER_CAPACITY)
+    }
+}
+
+impl AsyncExt for WriteHalf {
+    type Handle = ShmipcHelper;
+
+    async fn ready(&self, _interest: Interest) -> io::Result<Ready> {
+        Err(ready_unsupported())
+    }
+
+    #[inline]
+    fn handle(&self) -> Self::Handle {
+        self.helper()
+    }
+}
+
+impl Connection for Stream {
+    type Address = Address;
+    type ReadHalf = ReadHalf;
+    type WriteHalf = WriteHalf;
+
+    #[inline]
+    fn peer_addr(&self) -> Option<Address> {
+        Some(self.addr.clone())
+    }
+
+    #[inline]
+    fn into_split(self) -> (Self::ReadHalf, Self::WriteHalf) {
+        Stream::into_split(self)
     }
 }
 
@@ -191,6 +282,7 @@ impl Listener {
     }
 }
 
+/// A shmipc listener as a stream of accepted [`Stream`]s and as a volo [`Incoming`].
 #[derive(Debug)]
 pub struct ListenerStream {
     inner: shmipc::Listener,
@@ -217,5 +309,35 @@ impl futures::stream::Stream for ListenerStream {
             Poll::Ready(res) => Poll::Ready(Some(res.map(Stream::new))),
             Poll::Pending => Poll::Pending,
         }
+    }
+}
+
+impl Incoming for ListenerStream {
+    type Conn = Stream;
+
+    async fn accept(&mut self) -> io::Result<Option<Self::Conn>> {
+        let conn = self.try_next().await?;
+        if let Some(conn) = &conn {
+            tracing::trace!("[VOLO] recv a shmipc connection from: {}", conn.addr);
+        }
+        Ok(conn)
+    }
+}
+
+/// Listens on the shmipc address with the default (or task-local) shmipc config.
+impl MakeIncoming for Address {
+    type Incoming = ListenerStream;
+
+    async fn make_incoming(self) -> io::Result<Self::Incoming> {
+        Listener::listen(self, None).await.map(ListenerStream::new)
+    }
+}
+
+/// Serves an already bound listener, for example one created with a custom config.
+impl MakeIncoming for Listener {
+    type Incoming = ListenerStream;
+
+    async fn make_incoming(self) -> io::Result<Self::Incoming> {
+        Ok(ListenerStream::new(self))
     }
 }

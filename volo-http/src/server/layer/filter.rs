@@ -1,6 +1,7 @@
 use std::marker::PhantomData;
 
 use motore::{Service, layer::Layer};
+use volo::net::Addr;
 
 use crate::{
     context::ServerContext,
@@ -89,22 +90,23 @@ pub struct Filter<S, H, R, T> {
     _marker: PhantomData<(R, T)>,
 }
 
-impl<S, B, H, R, T> Service<ServerContext, Request<B>> for Filter<S, H, R, T>
+impl<S, B, H, R, T, A> Service<ServerContext<A>, Request<B>> for Filter<S, H, R, T>
 where
-    S: Service<ServerContext, Request<B>> + Send + Sync + 'static,
+    S: Service<ServerContext<A>, Request<B>> + Send + Sync + 'static,
     S::Response: IntoResponse,
     S::Error: IntoResponse,
     B: Send,
-    H: HandlerWithoutRequest<T, Result<(), R>> + Clone + Send + Sync + 'static,
+    H: HandlerWithoutRequest<T, Result<(), R>, A> + Clone + Send + Sync + 'static,
     R: IntoResponse + Send + Sync,
     T: Sync,
+    A: Addr,
 {
     type Response = Response;
     type Error = S::Error;
 
     async fn call(
         &self,
-        cx: &mut ServerContext,
+        cx: &mut ServerContext<A>,
         req: Request<B>,
     ) -> Result<Self::Response, Self::Error> {
         let (mut parts, body) = req.into_parts();

@@ -235,19 +235,22 @@ impl<R: AsyncRead> AsyncBufRead for BufReader<R> {
     }
 }
 
-impl<R: AsyncExt + Send + Sync> AsyncExt for BufReader<R> {
+impl<R> AsyncExt for BufReader<R>
+where
+    R: AsyncExt + Send + Sync,
+{
+    type Handle = R::Handle;
+
     async fn ready(&self, interest: tokio::io::Interest) -> io::Result<tokio::io::Ready> {
         self.inner.ready(interest).await
     }
 
-    #[cfg(feature = "shmipc")]
-    fn is_shmipc(&self) -> bool {
-        self.inner.is_shmipc()
+    fn handle(&self) -> Self::Handle {
+        self.inner.handle()
     }
 
-    #[cfg(feature = "shmipc")]
-    fn shmipc_helper(&self) -> crate::net::shmipc::ShmipcHelper {
-        self.inner.shmipc_helper()
+    fn read_buffer_hint(&self) -> Option<usize> {
+        self.inner.read_buffer_hint()
     }
 }
 

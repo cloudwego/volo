@@ -121,7 +121,10 @@ struct TestSpanProvider {
 }
 
 impl SpanProvider for TestSpanProvider {
-    fn on_serve(&self, cx: &ServerContext) -> Span {
+    fn on_serve<A>(&self, cx: &ServerContext<A>) -> Span
+    where
+        A: volo::net::Addr,
+    {
         // The loop also constructs a future for EOF after the request completes.
         if cx.req_msg_type.is_none() {
             return Span::none();
@@ -134,7 +137,10 @@ impl SpanProvider for TestSpanProvider {
         tracing::info_span!("request")
     }
 
-    fn on_encode(&self, cx: &ServerContext) -> Span {
+    fn on_encode<A>(&self, cx: &ServerContext<A>) -> Span
+    where
+        A: volo::net::Addr,
+    {
         assert_span("request");
         assert_eq!(cx.msg_type, Some(self.response_type));
         assert!(cx.stats.process_end_at().is_some());
@@ -142,12 +148,18 @@ impl SpanProvider for TestSpanProvider {
         tracing::info_span!("response")
     }
 
-    fn leave_encode(&self, _cx: &ServerContext) {
+    fn leave_encode<A>(&self, _cx: &ServerContext<A>)
+    where
+        A: volo::net::Addr,
+    {
         assert_span("response");
         self.events.push("leave_encode");
     }
 
-    fn leave_serve(&self, _cx: &ServerContext) {
+    fn leave_serve<A>(&self, _cx: &ServerContext<A>)
+    where
+        A: volo::net::Addr,
+    {
         assert_span("request");
         self.events.push("leave_serve");
     }
@@ -169,13 +181,14 @@ async fn run_request(
         fail: service_error,
     };
     let notify = Notify::new();
-    serve::<_, Bytes, Bytes, _, _, _>(
+    serve::<std::net::SocketAddr, _, _, _, Bytes, Bytes, _, _>(
         TestEncoder {
             events: events.clone(),
             fail: encode_error,
             response_type,
         },
         OneRequestDecoder(Some(request_type)),
+        (),
         notify.notified(),
         Arc::new(AtomicBool::new(false)),
         &service,
