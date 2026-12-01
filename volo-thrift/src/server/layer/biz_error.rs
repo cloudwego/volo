@@ -1,4 +1,5 @@
 use motore::{layer::Layer, service::Service};
+use volo::net::Addr;
 
 use crate::{ServerError, context::ServerContext};
 
@@ -31,18 +32,22 @@ pub struct BizErrorService<S> {
     inner: S,
 }
 
-impl<S, Req, Resp> Service<ServerContext, Req> for BizErrorService<S>
+impl<S, Req, Resp, A> Service<ServerContext<A>, Req> for BizErrorService<S>
 where
-    S: Service<ServerContext, Req, Response = Resp> + Send + 'static + Sync,
+    S: Service<ServerContext<A>, Req, Response = Resp> + Send + 'static + Sync,
     S::Error: Into<crate::ServerError>,
     Req: Send + 'static,
+    A: Addr,
 {
     type Response = S::Response;
-
     type Error = crate::ServerError;
 
     #[inline]
-    async fn call(&self, cx: &mut ServerContext, req: Req) -> Result<Self::Response, Self::Error> {
+    async fn call(
+        &self,
+        cx: &mut ServerContext<A>,
+        req: Req,
+    ) -> Result<Self::Response, Self::Error> {
         let ret = self.inner.call(cx, req).await.map_err(Into::into);
         if let Err(ServerError::Biz(err)) = ret.as_ref() {
             cx.common_stats.set_biz_error(err.clone());

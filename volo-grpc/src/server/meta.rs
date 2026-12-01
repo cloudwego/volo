@@ -1,10 +1,13 @@
-use std::{cell::RefCell, net::SocketAddr, str::FromStr, sync::Arc, task::Poll};
+use std::{
+    cell::RefCell, marker::PhantomData, net::SocketAddr, str::FromStr, sync::Arc, task::Poll,
+};
 
 use futures::{FutureExt, future::BoxFuture};
 use metainfo::{Backward, Forward};
 use tracing::Instrument;
-use volo::{FastStr, Service, context::Context};
+use volo::{FastStr, Service, context::Context, net::Addr};
 
+use super::incoming::PeerAddr;
 use crate::{
     Request, Response, Status,
     body::BoxBody,
@@ -24,35 +27,40 @@ macro_rules! status_to_http {
     };
 }
 
+/// Turns hyper requests into volo requests with a [`ServerContext`]: it moves the gRPC metadata of
+/// a request into the context and the metainfo, and the metainfo back into the response.
+///
+/// `A` is the address type of the server's contexts, the peer address type of its listener.
 #[derive(Clone, Debug)]
-pub struct MetaService<S, SP = DefaultProvider> {
+pub struct MetaService<S, SP = DefaultProvider, A = SocketAddr> {
     inner: S,
     span_provider: SP,
+    _marker: PhantomData<fn(A)>,
 }
 
-impl<S, SP> MetaService<S, SP> {
+impl<S, SP, A> MetaService<S, SP, A> {
     pub fn new(inner: S, span_provider: SP) -> Self {
         MetaService {
             inner,
             span_provider,
+            _marker: PhantomData,
         }
     }
 }
 
-impl<S, SP> tower::Service<hyper::Request<BoxBody>> for MetaService<S, SP>
+impl<S, SP, A> tower::Service<hyper::Request<BoxBody>> for MetaService<S, SP, A>
 where
-    S: Service<ServerContext, Request<BoxBody>, Response = Response<BoxBody>>
+    S: Service<ServerContext<A>, Request<BoxBody>, Response = Response<BoxBody>>
         + Clone
         + Send
         + Sync
         + 'static,
     S::Error: Into<Status>,
     SP: SpanProvider,
+    A: Addr,
 {
     type Response = hyper::Response<BoxBody>;
-
     type Error = Status;
-
     type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
 
     fn poll_ready(&mut self, _: &mut std::task::Context<'_>) -> Poll<Result<(), Self::Error>> {
@@ -63,7 +71,8 @@ where
         let inner = self.inner.clone();
         let span_provider = self.span_provider.clone();
         async move {
-            let mut cx = ServerContext::default();
+            let mut cx = ServerContext::<A>::default();
+            let peer_addr = req.extensions().get::<PeerAddr<A>>().cloned();
 
             metainfo::METAINFO
                 .scope(RefCell::new(metainfo::MetaInfo::default()), async move {
@@ -81,11 +90,25 @@ where
                             let source_service = Arc::<str>::from(source_service.to_str()?);
                             let caller = cx.rpc_info_mut().caller_mut();
                             caller.set_service_name(source_service.into());
-                            if let Some(ad) = metadata.remove(HEADER_TRANS_REMOTE_ADDR) {
+                            // A remote address sent by the peer wins over the address of the
+                            // connection. It fits a context only over socket addresses; any
+                            // other context keeps the header for a layer that can hold it.
+                            if let Some(ad) = metadata.get(HEADER_TRANS_REMOTE_ADDR) {
                                 let addr = ad.to_str()?.parse::<SocketAddr>();
-                                if let Ok(addr) = addr {
-                                    caller.set_address(volo::net::Address::from(addr));
+                                match addr {
+                                    Ok(addr) if !caller.set_socket_addr(addr) => {}
+                                    _ => {
+                                        metadata.remove(HEADER_TRANS_REMOTE_ADDR);
+                                    }
                                 }
+                            }
+                        }
+                        // The connection's peer is the caller's address when no header set one,
+                        // whatever headers the client sent.
+                        let caller = cx.rpc_info_mut().caller_mut();
+                        if caller.address.is_none() {
+                            if let Some(PeerAddr(peer_addr)) = peer_addr {
+                                caller.set_address(peer_addr);
                             }
                         }
 

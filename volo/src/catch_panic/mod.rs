@@ -7,7 +7,7 @@
 //! For example of `Handler` implementations, see the `server::panic_handler` module in
 //! `volo-thrift` crate.
 //!
-//! For example of usage, see the `examples/src/hello/thrift_server_panic.rs` file in the repo.
+//! For example of usage, see the `examples/src/thrift/hello/server_panic.rs` file in the repo.
 
 use std::{fmt, panic::AssertUnwindSafe};
 

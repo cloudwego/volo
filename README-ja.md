@@ -24,7 +24,7 @@ Voloは、AFITとRPITITによって強化されたミドルウェア抽象とし
 
 ### クレート
 
-Voloは主に6つのクレートで構成されています：
+Voloは主に以下のクレートで構成されています：
 
 1. フレームワークの共通コンポーネントを含む[`volo`][volo]クレート。
 2. Thrift RPC実装を提供する[`volo-thrift`][volo-thrift]クレート。
@@ -33,6 +33,8 @@ Voloは主に6つのクレートで構成されています：
 5. ThriftおよびProtobufコードを生成する[`volo-build`][volo-build]クレート。
 6. 新しいプロジェクトをブートストラップし、IDLファイルを管理するCLIインターフェースを提供する[`volo-cli`][volo-cli]クレート。
 7. フレームワークのマクロを提供する[`volo-macros`][volo-macros]クレート。
+8. voloのトランスポート拡張ポイント上に構築された共有メモリIPCトランスポート（Unix限定）を提供する[`volo-shmipc`][volo-shmipc]クレート。
+9. voloのトランスポート拡張ポイント上に構築されたUnixドメインソケットトランスポートを提供する[`volo-unixsocket`][volo-unixsocket]クレート。
 
 ### 特徴
 
@@ -129,4 +131,6 @@ VoloはMITライセンスとApache License（バージョン2.0）のデュア�
 [volo-build]: https://docs.rs/volo-build
 [volo-cli]: https://crates.io/crates/volo-cli
 [volo-macros]: https://docs.rs/volo-macros
+[volo-shmipc]: https://docs.rs/volo-shmipc
+[volo-unixsocket]: https://docs.rs/volo-unixsocket
 [examples]: https://github.com/cloudwego/volo/tree/main/examples

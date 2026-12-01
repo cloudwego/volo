@@ -26,13 +26,16 @@ use motore::{
 };
 use parking_lot::RwLock;
 use scopeguard::defer;
-use tokio::sync::Notify;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::Notify,
+};
 use tracing::Instrument;
 #[cfg(feature = "__tls")]
-use volo::net::{conn::ConnStream, tls::ServerTlsConfig};
+use volo::net::tls::{ServerTlsConfig, TlsIncoming};
 use volo::{
     context::Context,
-    net::{Address, MakeIncoming, conn::Conn, incoming::Incoming},
+    net::{Addr, MakeIncoming, conn::Connection, incoming::Incoming},
 };
 
 use self::span_provider::{DefaultProvider, SpanProvider};
@@ -77,7 +80,6 @@ pub mod prelude {
 /// ```no_run
 /// use std::net::SocketAddr;
 ///
-/// use volo::net::Address;
 /// use volo_http::server::{
 ///     Server,
 ///     route::{Router, get},
@@ -89,7 +91,6 @@ pub mod prelude {
 ///
 /// let app = Router::new().route("/", get(index));
 /// let addr = "[::]:8080".parse::<SocketAddr>().unwrap();
-/// let addr = Address::from(addr);
 ///
 /// # tokio_test::block_on(async {
 /// Server::new(app).run(addr).await.unwrap();
@@ -125,7 +126,8 @@ impl<S> Server<S, Identity, DefaultProvider> {
 impl<S, L, SP> Server<S, L, SP> {
     /// Enable TLS with the specified configuration.
     ///
-    /// If not set, the server will not use TLS.
+    /// If not set, the server will not use TLS. With it, every connection the listener accepts
+    /// goes through a TLS handshake first ([`TlsIncoming`]).
     #[cfg(feature = "__tls")]
     #[cfg_attr(docsrs, doc(cfg(any(feature = "rustls", feature = "native-tls"))))]
     pub fn tls_config(mut self, config: impl Into<ServerTlsConfig>) -> Self {
@@ -295,16 +297,24 @@ impl<S, L, SP> Server<S, L, SP> {
     }
 
     /// The main entry point for the server.
-    pub async fn run<MI, B>(self, mk_incoming: MI) -> Result<(), BoxError>
+    ///
+    /// The listener's connections must report peers of the address type `A` of the service's
+    /// contexts: [`SocketAddr`](std::net::SocketAddr) for the built-in TCP listener, a transport's
+    /// own type for its listener, and `Either` of both for an
+    /// [`EitherIncoming`](volo::net::EitherIncoming).
+    pub async fn run<MI, B, A>(self, mk_incoming: MI) -> Result<(), BoxError>
     where
-        S: Service<ServerContext, Request<B>> + Send + Sync + 'static,
+        MI: MakeIncoming,
+        MI::Incoming:
+            Incoming<Conn: Connection<Address = A> + AsyncRead + AsyncWrite + Unpin + Sync>,
+        A: Addr,
+        L: Layer<S> + Send + Sync + 'static,
+        L::Service: Service<ServerContext<A>, Request, Error = Infallible> + Send + Sync + 'static,
+        <L::Service as Service<ServerContext<A>, Request>>::Response: IntoResponse,
+        S: Service<ServerContext<A>, Request<B>> + Send + Sync + 'static,
         S::Response: IntoResponse,
         S::Error: IntoResponse,
-        L: Layer<S> + Send + Sync + 'static,
-        L::Service: Service<ServerContext, Request, Error = Infallible> + Send + Sync + 'static,
-        <L::Service as Service<ServerContext, Request>>::Response: IntoResponse,
         SP: SpanProvider + Clone + Send + Sync + Unpin + 'static,
-        MI: MakeIncoming,
     {
         let server = Arc::new(self.server);
         let service = Arc::new(self.layer.layer(self.service));
@@ -318,6 +328,30 @@ impl<S, L, SP> Server<S, L, SP> {
         // notifier for stopping all inflight connections
         let exit_notify = Arc::new(Notify::const_new());
 
+        #[cfg(feature = "__tls")]
+        let handler = match self.tls_config {
+            Some(tls_config) => tokio::spawn(serve(
+                server,
+                TlsIncoming::new(incoming, tls_config),
+                service,
+                self.config,
+                exit_flag.clone(),
+                conn_cnt.clone(),
+                exit_notify.clone(),
+                self.span_provider,
+            )),
+            None => tokio::spawn(serve(
+                server,
+                incoming,
+                service,
+                self.config,
+                exit_flag.clone(),
+                conn_cnt.clone(),
+                exit_notify.clone(),
+                self.span_provider,
+            )),
+        };
+        #[cfg(not(feature = "__tls"))]
         let handler = tokio::spawn(serve(
             server,
             incoming,
@@ -327,8 +361,6 @@ impl<S, L, SP> Server<S, L, SP> {
             conn_cnt.clone(),
             exit_notify.clone(),
             self.span_provider,
-            #[cfg(feature = "__tls")]
-            self.tls_config,
         ));
 
         #[cfg(target_family = "unix")]
@@ -393,7 +425,7 @@ impl<S, L, SP> Server<S, L, SP> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn serve<I, S, SP>(
+async fn serve<A, I, S, SP>(
     server: Arc<auto::Builder<TokioExecutor>>,
     mut incoming: I,
     service: S,
@@ -402,10 +434,11 @@ async fn serve<I, S, SP>(
     conn_cnt: Arc<AtomicUsize>,
     exit_notify: Arc<Notify>,
     span_provider: SP,
-    #[cfg(feature = "__tls")] tls_config: Option<ServerTlsConfig>,
 ) where
+    A: Addr,
     I: Incoming,
-    S: Service<ServerContext, Request> + Clone + Unpin + Send + Sync + 'static,
+    I::Conn: Connection<Address = A> + AsyncRead + AsyncWrite + Unpin,
+    S: Service<ServerContext<A>, Request> + Clone + Unpin + Send + Sync + 'static,
     S::Response: IntoResponse,
     S::Error: IntoResponse,
     SP: SpanProvider + Clone + Send + Sync + Unpin + 'static,
@@ -419,28 +452,11 @@ async fn serve<I, S, SP>(
             Ok(Some(conn)) => conn,
             _ => continue,
         };
-        #[cfg(feature = "__tls")]
-        let conn = {
-            let Conn { stream, info } = conn;
-            match (stream, &tls_config) {
-                (ConnStream::Tcp(stream), Some(tls_config)) => {
-                    let stream = match tls_config.acceptor.accept(stream).await {
-                        Ok(conn) => conn,
-                        Err(err) => {
-                            tracing::trace!("[Volo-HTTP] tls handshake error: {err:?}");
-                            continue;
-                        }
-                    };
-                    Conn { stream, info }
-                }
-                (stream, _) => Conn { stream, info },
-            }
-        };
 
-        let peer = match conn.info.peer_addr {
-            Some(ref peer) => {
+        let peer = match conn.peer_addr() {
+            Some(peer) => {
                 tracing::trace!("accept connection from: {peer:?}");
-                peer.clone()
+                peer
             }
             None => {
                 tracing::info!("no peer address found from server connection");
@@ -465,13 +481,14 @@ async fn serve<I, S, SP>(
     }
 }
 
-async fn serve_conn<S>(
+async fn serve_conn<C, S>(
     server: Arc<auto::Builder<TokioExecutor>>,
-    conn: Conn,
+    conn: C,
     service: S,
     conn_cnt: Arc<AtomicUsize>,
     exit_notify: Arc<Notify>,
 ) where
+    C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     S: hyper::service::Service<HyperRequest, Response = Response> + Unpin,
     S::Future: Send + 'static,
     S::Error: Error + Send + Sync + 'static,
@@ -507,21 +524,22 @@ async fn serve_conn<S>(
 }
 
 #[derive(Clone)]
-struct HyperService<S, SP> {
+struct HyperService<S, SP, A> {
     inner: S,
-    peer: Address,
+    peer: A,
     config: Config,
     span_provider: SP,
 }
 
 type HyperRequest = http::request::Request<hyper::body::Incoming>;
 
-impl<S, SP> hyper::service::Service<HyperRequest> for HyperService<S, SP>
+impl<S, SP, A> hyper::service::Service<HyperRequest> for HyperService<S, SP, A>
 where
-    S: Service<ServerContext, Request> + Clone + Send + Sync + 'static,
+    S: Service<ServerContext<A>, Request> + Clone + Send + Sync + 'static,
     S::Response: IntoResponse,
     S::Error: IntoResponse,
     SP: SpanProvider + Clone + Send + Sync + 'static,
+    A: Addr,
 {
     type Response = Response;
     type Error = Infallible;

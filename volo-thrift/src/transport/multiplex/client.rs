@@ -1,7 +1,10 @@
 use std::{io, marker::PhantomData};
 
-use motore::service::{Service, UnaryService};
-use volo::net::{Address, dial::MakeTransport};
+use motore::{
+    layer::Layer,
+    service::{Service, UnaryService},
+};
+use volo::net::dial::{MakeTransport, TransportCapabilities};
 
 use crate::{
     ClientError, EntryMessage, ThriftMessage,
@@ -9,7 +12,8 @@ use crate::{
     context::ClientContext,
     protocol::TMessageType,
     transport::{
-        dial::TransportAcquirer,
+        dial::{Acquire, DialCapabilities, TransportAcquirer},
+        fallback::{Fallback, FallbackAcquireLayer, FallbackAcquirer},
         multiplex::thrift_transport::ThriftTransport,
         pool::{Config, Ver},
     },
@@ -52,7 +56,7 @@ where
     }
 }
 
-impl<MkT, MkC, Resp> UnaryService<Address> for MakeClientTransport<MkT, MkC, Resp>
+impl<MkT, MkC, Resp> UnaryService<MkT::Address> for MakeClientTransport<MkT, MkC, Resp>
 where
     MkT: MakeTransport,
     MkC: MakeCodec<MkT::ReadHalf, MkT::WriteHalf> + Sync,
@@ -61,12 +65,11 @@ where
     type Response = ThriftTransport<MkC::Encoder, Resp>;
     type Error = io::Error;
 
-    async fn call(&self, target: Address) -> Result<Self::Response, Self::Error> {
-        #[cfg(feature = "shmipc")]
-        if target.is_shmipc() {
+    async fn call(&self, target: MkT::Address) -> Result<Self::Response, Self::Error> {
+        if !self.make_transport.capabilities(&target).supports_multiplex {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "shmipc does not support multiplex",
+                "transport does not support multiplex",
             ));
         }
         let make_transport = self.make_transport.clone();
@@ -80,13 +83,30 @@ where
     }
 }
 
+impl<MkT, MkC, Resp> DialCapabilities<MkT::Address> for MakeClientTransport<MkT, MkC, Resp>
+where
+    MkT: MakeTransport,
+    MkC: MakeCodec<MkT::ReadHalf, MkT::WriteHalf>,
+{
+    #[inline]
+    fn capabilities(&self, addr: &MkT::Address) -> TransportCapabilities {
+        self.make_transport.capabilities(addr)
+    }
+}
+
+/// The acquirer of a multiplex client: the single-address acquirer under the address fallback.
+type ClientAcquirer<MkT, MkC, Resp> = FallbackAcquirer<
+    TransportAcquirer<MakeClientTransport<MkT, MkC, Resp>, <MkT as MakeTransport>::Address>,
+    <MkT as MakeTransport>::Address,
+>;
+
 pub struct Client<Resp, MkT, MkC>
 where
     MkT: MakeTransport,
     MkC: MakeCodec<MkT::ReadHalf, MkT::WriteHalf> + Sync,
     Resp: EntryMessage + Send + 'static,
 {
-    acquirer: TransportAcquirer<MakeClientTransport<MkT, MkC, Resp>>,
+    acquirer: ClientAcquirer<MkT, MkC, Resp>,
     _marker: PhantomData<Resp>,
 }
 
@@ -106,21 +126,32 @@ where
 
 impl<Resp, MkT, MkC> Client<Resp, MkT, MkC>
 where
+    Resp: EntryMessage + Send + 'static,
     MkT: MakeTransport,
     MkC: MakeCodec<MkT::ReadHalf, MkT::WriteHalf> + Sync,
-    Resp: EntryMessage + Send + 'static,
 {
     pub fn new(make_transport: MkT, pool_cfg: Option<Config>, make_codec: MkC) -> Self {
         let make_transport = MakeClientTransport::new(make_transport, make_codec);
-        let acquirer = TransportAcquirer::new(make_transport, pool_cfg);
+        let acquirer =
+            FallbackAcquireLayer::new(None).layer(TransportAcquirer::new(make_transport, pool_cfg));
         Client {
             acquirer,
             _marker: PhantomData,
         }
     }
+
+    /// Falls back to another address when no transport to the primary can be acquired; see
+    /// [`ClientBuilder::with_fallback`](crate::client::ClientBuilder::with_fallback).
+    pub(crate) fn with_fallback(self, fallback: Option<Fallback<MkT::Address>>) -> Self {
+        Client {
+            acquirer: FallbackAcquireLayer::new(fallback).layer(self.acquirer.into_inner()),
+            _marker: self._marker,
+        }
+    }
 }
 
-impl<Req, Resp, MkT, MkC> Service<ClientContext, ThriftMessage<Req>> for Client<Resp, MkT, MkC>
+impl<Req, Resp, MkT, MkC> Service<ClientContext<MkT::Address>, ThriftMessage<Req>>
+    for Client<Resp, MkT, MkC>
 where
     Req: Send + 'static + EntryMessage,
     Resp: EntryMessage + Send + 'static + Sync,
@@ -128,17 +159,19 @@ where
     MkC: MakeCodec<MkT::ReadHalf, MkT::WriteHalf> + Sync,
 {
     type Response = Option<ThriftMessage<Resp>>;
-
     type Error = ClientError;
 
     async fn call(
         &self,
-        cx: &mut ClientContext,
+        cx: &mut ClientContext<MkT::Address>,
         req: ThriftMessage<Req>,
     ) -> Result<Self::Response, Self::Error> {
         let oneway = cx.message_type == TMessageType::OneWay;
-        // Acquire happens before `send`; the candidate walk and stats live in the acquirer.
-        // A multiplex acquire always yields a pooled lease (shmipc candidates are skipped).
+        // Acquire happens before `send`, and so does any address fallback: the acquirer is the
+        // only thing that may try another address, and it never sees the request. A transport
+        // that cannot multiplex is rejected before dialing (which is one way a fallback is
+        // taken), and every self-pooling transport volo ships is one of those, so what is
+        // acquired here is a pooled lease.
         let acquired = self.acquirer.acquire(cx, Ver::Multiplex).await?;
         let resp = acquired.transport().send(cx, req, oneway).await;
         if let Ok(None) = resp {

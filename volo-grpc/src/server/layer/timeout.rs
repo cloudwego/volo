@@ -10,6 +10,7 @@ use metainfo::METAINFO;
 use motore::{Service, layer::Layer};
 use pin_project::pin_project;
 use tokio::time::{self, Sleep};
+use volo::net::Addr;
 
 use crate::{Request, context::ServerContext, status::Status};
 
@@ -41,17 +42,18 @@ impl<S> Layer<S> for TimeoutLayer {
     }
 }
 
-impl<S, T> Service<ServerContext, Request<T>> for Timeout<S>
+impl<S, T, A> Service<ServerContext<A>, Request<T>> for Timeout<S>
 where
-    S: Service<ServerContext, Request<T>, Error = Status> + Send + Sync,
+    S: Service<ServerContext<A>, Request<T>, Error = Status> + Send + Sync,
     T: Send + 'static,
+    A: Addr,
 {
     type Response = S::Response;
     type Error = Status;
 
     async fn call(
         &self,
-        _cx: &mut ServerContext,
+        _cx: &mut ServerContext<A>,
         req: Request<T>,
     ) -> Result<Self::Response, Self::Error> {
         let client_timeout =

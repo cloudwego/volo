@@ -1,26 +1,35 @@
 //! Context and its utilities of server
 
+use std::net::SocketAddr;
+
 use chrono::{DateTime, Local};
 use volo::{
     context::{Context, Reusable, Role, RpcCx, RpcInfo},
-    net::Address,
+    net::Addr,
     newtype_impl_context,
 };
 
 use crate::{
     server::param::PathParamsVec,
-    utils::macros::{impl_deref_and_deref_mut, impl_getter, stat_impl},
+    utils::macros::{impl_getter, stat_impl},
 };
 
 /// RPC context of http server
+///
+/// `A` is the address type of the transport the server listens on; it defaults to [`SocketAddr`],
+/// the address of the built-in TCP transport, and is fixed by the listener passed to
+/// `Server::run`.
 #[derive(Debug)]
-pub struct ServerContext(pub(crate) RpcCx<ServerCxInner, Config>);
+pub struct ServerContext<A: Addr = SocketAddr>(pub(crate) RpcCx<ServerCxInner, Config, A>);
 
-impl ServerContext {
+impl<A> ServerContext<A>
+where
+    A: Addr,
+{
     /// Create a new [`ServerContext`] with the address of client
-    pub fn new(peer: Address) -> Self {
+    pub fn new(peer: A) -> Self {
         let mut cx = RpcCx::new(
-            RpcInfo::<Config>::with_role(Role::Server),
+            RpcInfo::<Config, A>::with_role(Role::Server),
             ServerCxInner::default(),
         );
         cx.rpc_info_mut().caller_mut().set_address(peer);
@@ -28,9 +37,28 @@ impl ServerContext {
     }
 }
 
-impl_deref_and_deref_mut!(ServerContext, RpcCx<ServerCxInner, Config>, 0);
+impl<A> std::ops::Deref for ServerContext<A>
+where
+    A: Addr,
+{
+    type Target = RpcCx<ServerCxInner, Config, A>;
 
-newtype_impl_context!(ServerContext, Config, 0);
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<A> std::ops::DerefMut for ServerContext<A>
+where
+    A: Addr,
+{
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+newtype_impl_context!(ServerContext<A>, Config, 0);
 
 /// Inner details of [`ServerContext`]
 #[derive(Clone, Debug, Default)]
@@ -79,9 +107,9 @@ impl ServerStats {
     stat_impl!(write_finish);
 }
 
-/// Configuration of the request
+/// Configuration of the request.
 ///
-/// It is empty currently
+/// It records whether the request arrived over TLS (with a TLS feature enabled).
 #[derive(Clone, Debug, Default)]
 pub struct Config {
     #[cfg(feature = "__tls")]

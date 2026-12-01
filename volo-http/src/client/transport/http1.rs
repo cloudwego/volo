@@ -23,7 +23,7 @@ impl Config {
     /// Set whether HTTP/1 connections will write header names as title case at
     /// the socket level.
     ///
-    /// Default is false.
+    /// Default is true.
     pub fn set_title_case_headers(&mut self, title_case_headers: bool) -> &mut Self {
         self.title_case_headers = title_case_headers;
         self

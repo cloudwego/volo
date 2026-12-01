@@ -5,9 +5,16 @@ use update_informer::{Check, registry};
 use volo_cli::model;
 
 fn main() {
-    // set default log level if not set
+    let cmd = model::RootCommand::parse();
+    // set default log level if not set; `-v` raises it
     if std::env::var("RUST_LOG").is_err() {
-        unsafe { std::env::set_var("RUST_LOG", "WARN") };
+        let level = match cmd.verbose {
+            0 => "warn",
+            1 => "info",
+            2 => "debug",
+            _ => "trace",
+        };
+        unsafe { std::env::set_var("RUST_LOG", level) };
     }
     pretty_env_logger::init();
 
@@ -36,13 +43,6 @@ fn main() {
         }
     }
 
-    let cmd = model::RootCommand::parse();
-    // set log level according to verbose
-    match cmd.verbose {
-        0 => log::set_max_level(log::LevelFilter::Info),
-        1 => log::set_max_level(log::LevelFilter::Debug),
-        _ => log::set_max_level(log::LevelFilter::Trace),
-    }
     debug!("Command parse result: {cmd:?}");
     let res = cmd.run();
     if let Err(e) = res.as_ref() {

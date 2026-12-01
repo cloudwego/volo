@@ -4,6 +4,7 @@ use motore::{
     layer::{Identity, Layer, Stack},
     service::Service,
 };
+use volo::net::Addr;
 
 use super::NamedService;
 use crate::{
@@ -111,19 +112,20 @@ impl<S, T, U> CodecService<S, T, U> {
     }
 }
 
-impl<S, T, U> Service<ServerContext, Request<BoxBody>> for CodecService<S, T, U>
+impl<S, T, U, A> Service<ServerContext<A>, Request<BoxBody>> for CodecService<S, T, U>
 where
-    S: Service<ServerContext, Request<T>, Response = Response<U>> + Sync,
+    S: Service<ServerContext<A>, Request<T>, Response = Response<U>> + Sync,
     S::Error: Into<Status>,
     T: RecvEntryMessage,
     U: SendEntryMessage,
+    A: Addr,
 {
     type Response = Response<BoxBody>;
     type Error = Status;
 
     async fn call(
         &self,
-        cx: &mut ServerContext,
+        cx: &mut ServerContext<A>,
         req: Request<BoxBody>,
     ) -> Result<Self::Response, Self::Error> {
         let (metadata, extensions, body) = req.into_parts();

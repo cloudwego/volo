@@ -2,7 +2,7 @@
 //!
 //! See [`FromContext`] and [`FromRequest`] for more details.
 
-use std::{convert::Infallible, fmt, marker::PhantomData};
+use std::{convert::Infallible, fmt, marker::PhantomData, net::SocketAddr};
 
 use bytes::Bytes;
 use faststr::FastStr;
@@ -16,7 +16,7 @@ use http::{
 };
 use http_body::Body;
 use http_body_util::BodyExt;
-use volo::{context::Context, net::Address};
+use volo::{context::Context, net::Addr};
 
 use super::IntoResponse;
 use crate::{
@@ -42,7 +42,11 @@ mod private {
 ///
 /// [`FromContext`] only borrows [`ServerContext`] and [`Parts`]. If your extractor needs to
 /// consume [`Parts`] or the whole [`Request`], please use [`FromRequest`] instead.
-pub trait FromContext: Sized {
+///
+/// `A` is the address type of the server's contexts; it defaults to [`SocketAddr`], the address
+/// of the built-in TCP transport. An extractor that does not look at the peer address implements
+/// the trait for every `A: Addr`.
+pub trait FromContext<A: Addr = SocketAddr>: Sized {
     /// If the extractor fails, it will return this `Rejection` type.
     ///
     /// The `Rejection` should implement [`IntoResponse`]. If extractor fails in handler, the
@@ -52,7 +56,7 @@ pub trait FromContext: Sized {
 
     /// Extract the type from context.
     fn from_context(
-        cx: &mut ServerContext,
+        cx: &mut ServerContext<A>,
         parts: &mut Parts,
     ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send;
 }
@@ -64,7 +68,11 @@ pub trait FromContext: Sized {
 ///
 /// [`FromRequest`] will consume [`Request`], so it can only be used once in a handler. If
 /// your extractor does not need to consume [`Request`], please use [`FromContext`] instead.
-pub trait FromRequest<B = crate::body::Body, M = private::ViaRequest>: Sized {
+///
+/// `A` is the address type of the server's contexts, see [`FromContext`].
+pub trait FromRequest<B = crate::body::Body, A: Addr = SocketAddr, M = private::ViaRequest>:
+    Sized
+{
     /// If the extractor fails, it will return this `Rejection` type.
     ///
     /// The `Rejection` should implement [`IntoResponse`]. If extractor fails in handler, the
@@ -74,7 +82,7 @@ pub trait FromRequest<B = crate::body::Body, M = private::ViaRequest>: Sized {
 
     /// Extract the type from request.
     fn from_request(
-        cx: &mut ServerContext,
+        cx: &mut ServerContext<A>,
         parts: Parts,
         body: B,
     ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send;
@@ -181,41 +189,44 @@ impl MaybeInvalid<FastStr> {
     }
 }
 
-impl<T> FromContext for Option<T>
+impl<T, A> FromContext<A> for Option<T>
 where
-    T: FromContext,
+    T: FromContext<A>,
+    A: Addr,
 {
     type Rejection = Infallible;
 
     async fn from_context(
-        cx: &mut ServerContext,
+        cx: &mut ServerContext<A>,
         parts: &mut Parts,
     ) -> Result<Self, Self::Rejection> {
         Ok(T::from_context(cx, parts).await.ok())
     }
 }
 
-impl<T> FromContext for Result<T, T::Rejection>
+impl<T, A> FromContext<A> for Result<T, T::Rejection>
 where
-    T: FromContext,
+    T: FromContext<A>,
+    A: Addr,
 {
     type Rejection = Infallible;
 
     async fn from_context(
-        cx: &mut ServerContext,
+        cx: &mut ServerContext<A>,
         parts: &mut Parts,
     ) -> Result<Self, Self::Rejection> {
         Ok(T::from_context(cx, parts).await)
     }
 }
 
-impl FromContext for Address {
+/// The peer address of a server over the built-in TCP transport.
+impl FromContext for SocketAddr {
     type Rejection = Infallible;
 
     async fn from_context(
         cx: &mut ServerContext,
         _parts: &mut Parts,
-    ) -> Result<Address, Self::Rejection> {
+    ) -> Result<SocketAddr, Self::Rejection> {
         Ok(cx
             .rpc_info()
             .caller()
@@ -224,11 +235,14 @@ impl FromContext for Address {
     }
 }
 
-impl FromContext for Uri {
+impl<A> FromContext<A> for Uri
+where
+    A: Addr,
+{
     type Rejection = Infallible;
 
     async fn from_context(
-        _cx: &mut ServerContext,
+        _cx: &mut ServerContext<A>,
         parts: &mut Parts,
     ) -> Result<Uri, Self::Rejection> {
         Ok(parts.uri.to_owned())
@@ -247,11 +261,14 @@ impl fmt::Display for FullUri {
     }
 }
 
-impl FromContext for FullUri {
+impl<A> FromContext<A> for FullUri
+where
+    A: Addr,
+{
     type Rejection = http::Error;
 
     async fn from_context(
-        cx: &mut ServerContext,
+        cx: &mut ServerContext<A>,
         parts: &mut Parts,
     ) -> Result<Self, Self::Rejection> {
         let scheme = if is_tls(cx) {
@@ -280,21 +297,30 @@ impl IntoResponse for http::Error {
     }
 }
 
-impl FromContext for Method {
+impl<A> FromContext<A> for Method
+where
+    A: Addr,
+{
     type Rejection = Infallible;
 
     async fn from_context(
-        _cx: &mut ServerContext,
+        _cx: &mut ServerContext<A>,
         parts: &mut Parts,
     ) -> Result<Method, Self::Rejection> {
         Ok(parts.method.to_owned())
     }
 }
 
-impl FromContext for ClientIp {
+impl<A> FromContext<A> for ClientIp
+where
+    A: Addr,
+{
     type Rejection = Infallible;
 
-    async fn from_context(cx: &mut ServerContext, _: &mut Parts) -> Result<Self, Self::Rejection> {
+    async fn from_context(
+        cx: &mut ServerContext<A>,
+        _: &mut Parts,
+    ) -> Result<Self, Self::Rejection> {
         if let Some(client_ip) = cx.extensions().get::<ClientIp>() {
             Ok(client_ip.to_owned())
         } else {
@@ -304,14 +330,15 @@ impl FromContext for ClientIp {
 }
 
 #[cfg(feature = "query")]
-impl<T> FromContext for Query<T>
+impl<T, A> FromContext<A> for Query<T>
 where
     T: serde::de::DeserializeOwned,
+    A: Addr,
 {
     type Rejection = serde_urlencoded::de::Error;
 
     async fn from_context(
-        _cx: &mut ServerContext,
+        _cx: &mut ServerContext<A>,
         parts: &mut Parts,
     ) -> Result<Self, Self::Rejection> {
         let query = parts.uri.query().unwrap_or_default();
@@ -327,15 +354,16 @@ impl IntoResponse for serde_urlencoded::de::Error {
     }
 }
 
-impl<B, T> FromRequest<B, private::ViaContext> for T
+impl<B, T, A> FromRequest<B, A, private::ViaContext> for T
 where
     B: Send,
-    T: FromContext + Sync,
+    T: FromContext<A> + Sync,
+    A: Addr,
 {
     type Rejection = T::Rejection;
 
     async fn from_request(
-        cx: &mut ServerContext,
+        cx: &mut ServerContext<A>,
         mut parts: Parts,
         _: B,
     ) -> Result<Self, Self::Rejection> {
@@ -343,15 +371,16 @@ where
     }
 }
 
-impl<B, T> FromRequest<B> for Option<T>
+impl<B, T, A> FromRequest<B, A> for Option<T>
 where
     B: Send,
-    T: FromRequest<B, private::ViaRequest> + Sync,
+    T: FromRequest<B, A, private::ViaRequest> + Sync,
+    A: Addr,
 {
     type Rejection = Infallible;
 
     async fn from_request(
-        cx: &mut ServerContext,
+        cx: &mut ServerContext<A>,
         parts: Parts,
         body: B,
     ) -> Result<Self, Self::Rejection> {
@@ -359,15 +388,16 @@ where
     }
 }
 
-impl<B, T> FromRequest<B> for Result<T, T::Rejection>
+impl<B, T, A> FromRequest<B, A> for Result<T, T::Rejection>
 where
     B: Send,
-    T: FromRequest<B, private::ViaRequest> + Sync,
+    T: FromRequest<B, A, private::ViaRequest> + Sync,
+    A: Addr,
 {
     type Rejection = Infallible;
 
     async fn from_request(
-        cx: &mut ServerContext,
+        cx: &mut ServerContext<A>,
         parts: Parts,
         body: B,
     ) -> Result<Self, Self::Rejection> {
@@ -375,14 +405,15 @@ where
     }
 }
 
-impl<B> FromRequest<B> for Request<B>
+impl<B, A> FromRequest<B, A> for Request<B>
 where
     B: Send,
+    A: Addr,
 {
     type Rejection = Infallible;
 
     async fn from_request(
-        _cx: &mut ServerContext,
+        _cx: &mut ServerContext<A>,
         parts: Parts,
         body: B,
     ) -> Result<Self, Self::Rejection> {
@@ -390,16 +421,17 @@ where
     }
 }
 
-impl<B> FromRequest<B> for Vec<u8>
+impl<B, A> FromRequest<B, A> for Vec<u8>
 where
     B: Body + Send,
     B::Data: Send,
     B::Error: Send,
+    A: Addr,
 {
     type Rejection = ExtractBodyError;
 
     async fn from_request(
-        cx: &mut ServerContext,
+        cx: &mut ServerContext<A>,
         parts: Parts,
         body: B,
     ) -> Result<Self, Self::Rejection> {
@@ -407,16 +439,17 @@ where
     }
 }
 
-impl<B> FromRequest<B> for Bytes
+impl<B, A> FromRequest<B, A> for Bytes
 where
     B: Body + Send,
     B::Data: Send,
     B::Error: Send,
+    A: Addr,
 {
     type Rejection = ExtractBodyError;
 
     async fn from_request(
-        _: &mut ServerContext,
+        _: &mut ServerContext<A>,
         parts: Parts,
         body: B,
     ) -> Result<Self, Self::Rejection> {
@@ -441,16 +474,17 @@ where
     }
 }
 
-impl<B> FromRequest<B> for String
+impl<B, A> FromRequest<B, A> for String
 where
     B: Body + Send,
     B::Data: Send,
     B::Error: Send,
+    A: Addr,
 {
     type Rejection = ExtractBodyError;
 
     async fn from_request(
-        cx: &mut ServerContext,
+        cx: &mut ServerContext<A>,
         parts: Parts,
         body: B,
     ) -> Result<Self, Self::Rejection> {
@@ -464,16 +498,17 @@ where
     }
 }
 
-impl<B> FromRequest<B> for FastStr
+impl<B, A> FromRequest<B, A> for FastStr
 where
     B: Body + Send,
     B::Data: Send,
     B::Error: Send,
+    A: Addr,
 {
     type Rejection = ExtractBodyError;
 
     async fn from_request(
-        cx: &mut ServerContext,
+        cx: &mut ServerContext<A>,
         parts: Parts,
         body: B,
     ) -> Result<Self, Self::Rejection> {
@@ -487,16 +522,17 @@ where
     }
 }
 
-impl<B, T> FromRequest<B> for MaybeInvalid<T>
+impl<B, T, A> FromRequest<B, A> for MaybeInvalid<T>
 where
     B: Body + Send,
     B::Data: Send,
     B::Error: Send,
+    A: Addr,
 {
     type Rejection = ExtractBodyError;
 
     async fn from_request(
-        cx: &mut ServerContext,
+        cx: &mut ServerContext<A>,
         parts: Parts,
         body: B,
     ) -> Result<Self, Self::Rejection> {
@@ -507,17 +543,18 @@ where
 }
 
 #[cfg(feature = "form")]
-impl<B, T> FromRequest<B> for Form<T>
+impl<B, T, A> FromRequest<B, A> for Form<T>
 where
     B: Body + Send,
     B::Data: Send,
     B::Error: Send,
     T: serde::de::DeserializeOwned,
+    A: Addr,
 {
     type Rejection = ExtractBodyError;
 
     async fn from_request(
-        cx: &mut ServerContext,
+        cx: &mut ServerContext<A>,
         parts: Parts,
         body: B,
     ) -> Result<Self, Self::Rejection> {
@@ -534,17 +571,18 @@ where
 }
 
 #[cfg(feature = "json")]
-impl<B, T> FromRequest<B> for Json<T>
+impl<B, T, A> FromRequest<B, A> for Json<T>
 where
     B: Body + Send,
     B::Data: Send,
     B::Error: Send,
     T: serde::de::DeserializeOwned,
+    A: Addr,
 {
     type Rejection = ExtractBodyError;
 
     async fn from_request(
-        cx: &mut ServerContext,
+        cx: &mut ServerContext<A>,
         parts: Parts,
         body: B,
     ) -> Result<Self, Self::Rejection> {
@@ -560,12 +598,18 @@ where
 }
 
 #[cfg(not(feature = "__tls"))]
-fn is_tls(_: &ServerContext) -> bool {
+fn is_tls<A>(_: &ServerContext<A>) -> bool
+where
+    A: Addr,
+{
     false
 }
 
 #[cfg(feature = "__tls")]
-fn is_tls(cx: &ServerContext) -> bool {
+fn is_tls<A>(cx: &ServerContext<A>) -> bool
+where
+    A: Addr,
+{
     cx.rpc_info().config().is_tls()
 }
 

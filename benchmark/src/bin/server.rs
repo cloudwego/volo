@@ -26,7 +26,6 @@ impl EchoServer for S {
 #[volo::main]
 async fn main() {
     let addr: SocketAddr = "[::]:8001".parse().unwrap();
-    let addr = volo::net::Address::from(addr);
 
     benchmark::benchmark::echo::EchoServerServer::new(S)
         .run(addr)

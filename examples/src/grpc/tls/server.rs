@@ -35,7 +35,6 @@ async fn main() {
 
     // Server address
     let addr: SocketAddr = "[::]:8080".parse().unwrap();
-    let addr = volo::net::Address::from(addr);
 
     Server::new()
         .tls_config(tls_config)

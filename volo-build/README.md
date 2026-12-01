@@ -23,25 +23,42 @@ Second, creates a `build.rs` file:
 
 ```rust,ignore
 fn main() {
-    volo_build::Builder::default().write().unwrap();
+    volo_build::ConfigBuilder::default().write().unwrap();
 }
 ```
 
 Third, creates a `volo.yml` file in the same directory of `build.rs` with the following layout:
 
 ```yaml
----
-idls:
-  - source: local
-    path: path/to/your/idl.thrift
-  - source: local
-    path: path/to/your/protobuf/idl.proto
-    includes:
-    - path/to/your/protobuf/
-  - source: git
-    repo: git@github.com:cloudwego/volo.git
-    ref: main
-    path: path/in/repo/idl.thrift
+entries:
+  default:
+    filename: volo_gen.rs
+    protocol: thrift
+    repos:
+      volo:
+        url: git@github.com:cloudwego/volo.git
+        ref: main
+        lock: <commit hash>
+    services:
+      - idl:
+          source: local
+          path: path/to/your/idl.thrift
+      - idl:
+          source: git
+          repo: volo
+          path: path/in/repo/idl.thrift
+  proto:
+    filename: volo_gen_proto.rs
+    protocol: protobuf
+    services:
+      - idl:
+          source: local
+          path: path/to/your/protobuf/idl.proto
+          includes:
+            - path/to/your/protobuf/
 ```
+
+Each entry generates one file for one protocol. `volo idl add` and `volo repo add` from `volo-cli`
+maintain this file for you, including the locked commit of each git repository.
 
 That's it!

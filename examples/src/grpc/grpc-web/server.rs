@@ -23,7 +23,6 @@ impl volo_gen::proto_gen::helloworld::Greeter for S {
 #[volo::main]
 async fn main() {
     let addr: SocketAddr = "[::]:8080".parse().unwrap();
-    let addr = volo::net::Address::from(addr);
 
     Server::new()
         .accept_http1(true)

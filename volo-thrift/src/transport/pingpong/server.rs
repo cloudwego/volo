@@ -8,7 +8,10 @@ use motore::service::Service;
 use pilota::thrift::ThriftException;
 use tokio::sync::futures::Notified;
 use tracing::*;
-use volo::{net::Address, volo_unreachable};
+use volo::{
+    net::{Addr, ext::ConnHandle},
+    volo_unreachable,
+};
 
 use crate::{
     DummyMessage, EntryMessage, ServerError, ThriftMessage,
@@ -21,35 +24,38 @@ use crate::{
 };
 
 #[allow(clippy::too_many_arguments)]
-pub async fn serve<Svc, Req, Resp, E, D, SP>(
+pub async fn serve<A, D, E, H, Req, Resp, SP, Svc>(
     mut encoder: E,
     mut decoder: D,
+    handle: H,
     notified: Notified<'_>,
     exit_mark: Arc<std::sync::atomic::AtomicBool>,
     service: &Svc,
-    stat_tracer: Arc<[crate::server::TraceFn]>,
-    peer_addr: Option<Address>,
+    stat_tracer: Arc<[crate::server::TraceFn<A>]>,
+    peer_addr: Option<A>,
     span_provider: SP,
 ) where
-    Svc: Service<ServerContext, Req, Response = Resp>,
-    Svc::Error: Into<ServerError>,
+    A: Addr,
+    D: Decoder,
+    E: Encoder,
+    H: ConnHandle,
     Req: EntryMessage,
     Resp: EntryMessage,
-    E: Encoder,
-    D: Decoder,
     SP: SpanProvider,
+    Svc: Service<ServerContext<A>, Req, Response = Resp>,
+    Svc::Error: Into<ServerError>,
 {
     tokio::pin!(notified);
 
     metainfo::METAINFO
         .scope(RefCell::new(MetaInfo::default()), async {
-            #[cfg(feature = "shmipc")]
-            let helper = decoder.shmipc_helper();
             loop {
                 // new context
                 let mut cx = SERVER_CONTEXT_CACHE.with(|cache| {
-                    let mut cache = cache.borrow_mut();
-                    cache.pop().unwrap_or_default()
+                    cache
+                        .borrow_mut()
+                        .pop::<ServerContext<A>>()
+                        .unwrap_or_default()
                 });
                 if let Some(peer_addr) = &peer_addr {
                     cx.rpc_info.caller_mut().set_address(peer_addr.clone());
@@ -71,8 +77,8 @@ pub async fn serve<Svc, Req, Resp, E, D, SP>(
                     cx,
                     peer_addr
                 );
-                #[cfg(feature = "shmipc")]
-                helper.release_read_and_reuse();
+                // The message is fully decoded: let the transport release its read side.
+                handle.release_read();
 
                 // Create the span before constructing the future. Keeping a large future live
                 // across on_serve's unwind edge can prevent the compiler from eliminating copies.
@@ -175,11 +181,8 @@ pub async fn serve<Svc, Req, Resp, E, D, SP>(
 
                     span_provider.leave_serve(&cx);
                     SERVER_CONTEXT_CACHE.with(|cache| {
-                        let mut cache = cache.borrow_mut();
-                        if cache.len() < cache.capacity() {
-                            cx.reset(Default::default());
-                            cache.push(cx);
-                        }
+                        cx.reset(Default::default());
+                        cache.borrow_mut().push(cx);
                     });
                     Ok(())
                 }

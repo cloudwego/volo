@@ -12,6 +12,7 @@ use bytes::{BufMut, BytesMut};
 use faststr::FastStr;
 use http::{StatusCode, request::Parts};
 use matchit::Params;
+use volo::net::Addr;
 
 use super::{IntoResponse, extract::FromContext};
 use crate::{
@@ -85,10 +86,16 @@ impl Deref for PathParamsVec {
     }
 }
 
-impl FromContext for PathParamsVec {
+impl<A> FromContext<A> for PathParamsVec
+where
+    A: Addr,
+{
     type Rejection = Infallible;
 
-    async fn from_context(cx: &mut ServerContext, _: &mut Parts) -> Result<Self, Self::Rejection> {
+    async fn from_context(
+        cx: &mut ServerContext<A>,
+        _: &mut Parts,
+    ) -> Result<Self, Self::Rejection> {
         Ok(cx.params().clone())
     }
 }
@@ -145,10 +152,16 @@ impl From<PathParamsVec> for PathParamsMap {
     }
 }
 
-impl FromContext for PathParamsMap {
+impl<A> FromContext<A> for PathParamsMap
+where
+    A: Addr,
+{
     type Rejection = Infallible;
 
-    async fn from_context(cx: &mut ServerContext, _: &mut Parts) -> Result<Self, Self::Rejection> {
+    async fn from_context(
+        cx: &mut ServerContext<A>,
+        _: &mut Parts,
+    ) -> Result<Self, Self::Rejection> {
         let params = cx.params();
         let mut inner = AHashMap::with_capacity(params.len());
 
@@ -210,13 +223,17 @@ impl_from_path_param!(FastStr);
 #[derive(Debug, Default, Clone)]
 pub struct PathParams<T>(pub T);
 
-impl<T> FromContext for PathParams<T>
+impl<T, A> FromContext<A> for PathParams<T>
 where
     T: FromPathParam,
+    A: Addr,
 {
     type Rejection = PathParamsRejection;
 
-    async fn from_context(cx: &mut ServerContext, _: &mut Parts) -> Result<Self, Self::Rejection> {
+    async fn from_context(
+        cx: &mut ServerContext<A>,
+        _: &mut Parts,
+    ) -> Result<Self, Self::Rejection> {
         let mut param_iter = cx.params().iter();
         let t = T::from_path_param(
             param_iter
@@ -234,7 +251,7 @@ macro_rules! impl_path_params_extractor {
         $($ty:ident),+ $(,)?
     ) => {
         #[allow(non_snake_case)]
-        impl<$($ty,)+> FromContext for PathParams<($($ty,)+)>
+        impl<$($ty,)+ A: Addr> FromContext<A> for PathParams<($($ty,)+)>
         where
             $(
                 $ty: FromPathParam,
@@ -243,7 +260,7 @@ macro_rules! impl_path_params_extractor {
             type Rejection = PathParamsRejection;
 
             async fn from_context(
-                cx: &mut ServerContext,
+                cx: &mut ServerContext<A>,
                 _: &mut Parts,
             ) -> Result<Self, Self::Rejection> {
                 let mut param_iter = cx.params().iter();

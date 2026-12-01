@@ -48,7 +48,7 @@ macro_rules! all_the_tuples {
 #[cfg(feature = "server")]
 pub(crate) use all_the_tuples;
 
-#[cfg(any(feature = "client", feature = "server"))]
+#[cfg(feature = "server")]
 macro_rules! impl_deref_and_deref_mut {
     ($type:ty, $inner:ty, $pos:tt) => {
         impl std::ops::Deref for $type {
@@ -67,7 +67,7 @@ macro_rules! impl_deref_and_deref_mut {
         }
     };
 }
-#[cfg(any(feature = "client", feature = "server"))]
+#[cfg(feature = "server")]
 pub(crate) use impl_deref_and_deref_mut;
 
 #[cfg(feature = "server")]

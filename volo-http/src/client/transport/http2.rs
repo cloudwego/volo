@@ -5,7 +5,7 @@ use std::time::Duration;
 use hyper::client::conn::http2::Builder;
 use hyper_util::rt::TokioExecutor;
 
-/// Configurations of HTTP1 Client.
+/// Configurations of HTTP2 Client.
 pub struct Config {
     keep_alive_interval: Option<Duration>,
     keep_alive_timeout: Duration,

@@ -15,7 +15,7 @@ use tokio::{
 };
 use volo::{
     context::{Role, RpcInfo},
-    net::Address,
+    net::Addr,
 };
 
 use crate::{
@@ -69,17 +69,12 @@ impl<E, Resp> ThriftTransport<E, Resp>
 where
     E: Encoder,
 {
-    pub fn new<
+    pub fn new<A, MkC, R, W>(read_half: R, write_half: W, make_codec: MkC, target: A) -> Self
+    where
+        A: Addr,
+        MkC: MakeCodec<R, W, Encoder = E>,
         R: AsyncRead + Send + Sync + Unpin + 'static,
         W: AsyncWrite + Send + Sync + Unpin + 'static,
-        MkC: MakeCodec<R, W, Encoder = E>,
-    >(
-        read_half: R,
-        write_half: W,
-        make_codec: MkC,
-        target: Address,
-    ) -> Self
-    where
         Resp: EntryMessage + Send + 'static,
     {
         tracing::trace!(
@@ -125,7 +120,7 @@ where
                             RpcInfo::with_role(Role::Client),
                             pilota::thrift::TMessageType::Call,
                         );
-                        let res = read_half.try_next::<Resp>(&mut cx, target.clone()).await;
+                        let res = read_half.try_next::<A, Resp>(&mut cx, &target).await;
                         if let Err(e) = res {
                             tracing::error!(
                                 "[VOLO] multiplex connection read error: {}, target: {}",
@@ -197,12 +192,16 @@ where
     E: Encoder,
     Resp: EntryMessage,
 {
-    pub async fn send<Req: EntryMessage>(
+    pub async fn send<A, Req>(
         &self,
-        cx: &mut ClientContext,
+        cx: &mut ClientContext<A>,
         msg: ThriftMessage<Req>,
         oneway: bool,
-    ) -> Result<Option<ThriftMessage<Resp>>, ClientError> {
+    ) -> Result<Option<ThriftMessage<Resp>>, ClientError>
+    where
+        A: Addr,
+        Req: EntryMessage,
+    {
         // check error and closed
         if self.read_error.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(ClientError::Application(ApplicationException::new(
@@ -301,11 +300,15 @@ impl<D> ReadHalf<D>
 where
     D: Decoder,
 {
-    pub async fn try_next<T: EntryMessage>(
+    pub async fn try_next<A, T>(
         &mut self,
         cx: &mut ClientContext,
-        target: Address,
-    ) -> Result<Option<ThriftMessage<T>>, ClientError> {
+        target: &A,
+    ) -> Result<Option<ThriftMessage<T>>, ClientError>
+    where
+        A: Addr,
+        T: EntryMessage,
+    {
         let thrift_msg = self.decoder.decode(cx).await.map_err(|e| {
             if should_log(&e) {
                 tracing::error!(

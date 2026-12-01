@@ -9,9 +9,9 @@ use std::{
 use http::{HeaderMap, HeaderName};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use motore::{Service, layer::Layer};
-use volo::{context::Context, net::Address};
+use volo::{context::Context, net::Addr};
 
-use crate::{context::ServerContext, request::Request};
+use crate::{context::ServerContext, request::Request, utils::socket_addr_of};
 
 /// [`Layer`] for extracting client ip
 ///
@@ -212,15 +212,15 @@ pub struct ClientIpService<S> {
 }
 
 impl<S> ClientIpService<S> {
-    fn get_client_ip(&self, cx: &ServerContext, headers: &HeaderMap) -> ClientIp {
-        let remote_ip = match &cx.rpc_info().caller().address {
-            Some(Address::Ip(socket_addr)) => Some(socket_addr.ip()),
-            #[cfg(target_family = "unix")]
-            Some(Address::Unix(_)) => None,
-            #[allow(unreachable_patterns)]
-            Some(_) => unimplemented!("unsupported type of address"),
-            None => return ClientIp(None),
+    fn get_client_ip<A>(&self, cx: &ServerContext<A>, headers: &HeaderMap) -> ClientIp
+    where
+        A: Addr,
+    {
+        let Some(address) = &cx.rpc_info().caller().address else {
+            return ClientIp(None);
         };
+        // Only a socket address has an IP; the peer of another transport has none.
+        let remote_ip = socket_addr_of(address).map(|socket_addr| socket_addr.ip());
 
         if let Some(remote_ip) = &remote_ip {
             if !self
@@ -256,17 +256,18 @@ impl<S> ClientIpService<S> {
     }
 }
 
-impl<S, B> Service<ServerContext, Request<B>> for ClientIpService<S>
+impl<S, B, A> Service<ServerContext<A>, Request<B>> for ClientIpService<S>
 where
-    S: Service<ServerContext, Request<B>> + Send + Sync + 'static,
+    S: Service<ServerContext<A>, Request<B>> + Send + Sync + 'static,
     B: Send,
+    A: Addr,
 {
     type Response = S::Response;
     type Error = S::Error;
 
     async fn call(
         &self,
-        cx: &mut ServerContext,
+        cx: &mut ServerContext<A>,
         req: Request<B>,
     ) -> Result<Self::Response, Self::Error> {
         let client_ip = self.get_client_ip(cx, req.headers());
@@ -282,7 +283,6 @@ mod client_ip_tests {
 
     use http::{HeaderValue, Method};
     use motore::{Service, layer::Layer};
-    use volo::net::Address;
 
     use crate::{
         body::BodyConversion,
@@ -307,9 +307,7 @@ mod client_ip_tests {
             )
             .layer(route);
 
-        let mut cx = ServerContext::new(Address::from(
-            SocketAddr::from_str("10.0.0.1:8080").unwrap(),
-        ));
+        let mut cx = ServerContext::new(SocketAddr::from_str("10.0.0.1:8080").unwrap());
 
         // Test case 1: no remote ip header
         let req = simple_req(Method::GET, "/", "");

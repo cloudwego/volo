@@ -61,6 +61,7 @@ use tungstenite::{
     handshake::derive_accept_key,
     protocol::{self, WebSocketConfig},
 };
+use volo::net::Addr;
 
 use crate::{
     body::Body,
@@ -363,11 +364,14 @@ fn header_eq(headers: &HeaderMap, key: HeaderName, value: &'static str) -> bool 
     header.as_bytes().eq_ignore_ascii_case(value.as_bytes())
 }
 
-impl FromContext for WebSocketUpgrade<DefaultOnFailedUpgrade> {
+impl<A> FromContext<A> for WebSocketUpgrade<DefaultOnFailedUpgrade>
+where
+    A: Addr,
+{
     type Rejection = WebSocketUpgradeRejectionError;
 
     async fn from_context(
-        _: &mut ServerContext,
+        _: &mut ServerContext<A>,
         parts: &mut Parts,
     ) -> Result<Self, Self::Rejection> {
         if parts.method != Method::GET {
@@ -575,7 +579,6 @@ mod websocket_tests {
     use tokio::net::TcpStream;
     use tokio_tungstenite::MaybeTlsStream;
     use tungstenite::ClientRequestBuilder;
-    use volo::net::Address;
 
     use super::*;
     use crate::{Server, request::Request, server::test_helpers};
@@ -608,11 +611,8 @@ mod websocket_tests {
             + Sync
             + 'static,
     {
-        let addr = Address::Ip(SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
-            port,
-        ));
-        tokio::spawn(Server::new(service).run(addr.clone()));
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), port);
+        tokio::spawn(Server::new(service).run(addr));
 
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 

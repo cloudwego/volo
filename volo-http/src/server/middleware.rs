@@ -1,8 +1,9 @@
 //! Server middleware utilities.
 
-use std::{convert::Infallible, marker::PhantomData, sync::Arc};
+use std::{convert::Infallible, marker::PhantomData, net::SocketAddr, sync::Arc};
 
 use motore::{layer::Layer, service::Service};
+use volo::net::Addr;
 
 use super::{
     IntoResponse,
@@ -14,13 +15,13 @@ use crate::{body::Body, context::ServerContext, request::Request, response::Resp
 /// A [`Layer`] from an async function
 ///
 /// This layer is created with [`from_fn`], see that function for more details.
-pub struct FromFnLayer<F, T, B, B2, E2> {
+pub struct FromFnLayer<F, T, B, B2, E2, A> {
     f: F,
     #[allow(clippy::type_complexity)]
-    _marker: PhantomData<fn(T, B, B2, E2)>,
+    _marker: PhantomData<fn(T, B, B2, E2, A)>,
 }
 
-impl<F, T, B, B2, E2> Clone for FromFnLayer<F, T, B, B2, E2>
+impl<F, T, B, B2, E2, A> Clone for FromFnLayer<F, T, B, B2, E2, A>
 where
     F: Clone,
 {
@@ -153,18 +154,22 @@ where
 ///     .route("/", get_service(service_fn(service)))
 ///     .layer(from_fn(converter));
 /// ```
-pub fn from_fn<F, T, B, B2, E2>(f: F) -> FromFnLayer<F, T, B, B2, E2> {
+pub fn from_fn<F, T, B, B2, E2, A>(f: F) -> FromFnLayer<F, T, B, B2, E2, A> {
     FromFnLayer {
         f,
         _marker: PhantomData,
     }
 }
 
-impl<S, F, T, B, B2, E2> Layer<S> for FromFnLayer<F, T, B, B2, E2>
+impl<S, F, T, B, B2, E2, A> Layer<S> for FromFnLayer<F, T, B, B2, E2, A>
 where
-    S: Service<ServerContext, Request<B2>, Response = Response, Error = E2> + Send + Sync + 'static,
+    S: Service<ServerContext<A>, Request<B2>, Response = Response, Error = E2>
+        + Send
+        + Sync
+        + 'static,
+    A: Addr,
 {
-    type Service = FromFn<Arc<S>, F, T, B, B2, E2>;
+    type Service = FromFn<Arc<S>, F, T, B, B2, E2, A>;
 
     fn layer(self, service: S) -> Self::Service {
         FromFn {
@@ -176,13 +181,14 @@ where
 }
 
 /// [`Service`] implementation from [`FromFnLayer`]
-pub struct FromFn<S, F, T, B, B2, E2> {
+pub struct FromFn<S, F, T, B, B2, E2, A> {
     service: S,
     f: F,
-    _marker: PhantomData<fn(T, B, B2, E2)>,
+    #[allow(clippy::type_complexity)]
+    _marker: PhantomData<fn(T, B, B2, E2, A)>,
 }
 
-impl<S, F, T, B, B2, E2> Clone for FromFn<S, F, T, B, B2, E2>
+impl<S, F, T, B, B2, E2, A> Clone for FromFn<S, F, T, B, B2, E2, A>
 where
     S: Clone,
     F: Clone,
@@ -196,23 +202,24 @@ where
     }
 }
 
-impl<S, F, T, B, B2, E2> Service<ServerContext, Request<B>> for FromFn<S, F, T, B, B2, E2>
+impl<S, F, T, B, B2, E2, A> Service<ServerContext<A>, Request<B>> for FromFn<S, F, T, B, B2, E2, A>
 where
-    S: Service<ServerContext, Request<B2>, Response = Response, Error = E2>
+    S: Service<ServerContext<A>, Request<B2>, Response = Response, Error = E2>
         + Clone
         + Send
         + Sync
         + 'static,
-    F: for<'r> MiddlewareHandlerFromFn<'r, T, B, B2, E2> + Sync,
+    F: for<'r> MiddlewareHandlerFromFn<'r, T, B, B2, E2, A> + Sync,
     B: Send,
     B2: 'static,
+    A: Addr,
 {
     type Response = Response;
     type Error = Infallible;
 
     async fn call(
         &self,
-        cx: &mut ServerContext,
+        cx: &mut ServerContext<A>,
         req: Request<B>,
     ) -> Result<Self::Response, Self::Error> {
         let next = Next {
@@ -228,13 +235,16 @@ where
 /// response.
 ///
 /// See [`from_fn`] for more details.
-pub struct Next<B = Body, E = Infallible> {
-    service: Route<B, E>,
+pub struct Next<B = Body, E = Infallible, A: Addr = SocketAddr> {
+    service: Route<B, E, A>,
 }
 
-impl<B, E> Next<B, E> {
+impl<B, E, A> Next<B, E, A>
+where
+    A: Addr,
+{
     /// Call the inner [`Service`]
-    pub async fn run(self, cx: &mut ServerContext, req: Request<B>) -> Result<Response, E> {
+    pub async fn run(self, cx: &mut ServerContext<A>, req: Request<B>) -> Result<Response, E> {
         self.service.call(cx, req).await
     }
 }
@@ -242,12 +252,12 @@ impl<B, E> Next<B, E> {
 /// A [`Layer`] for mapping a response
 ///
 /// This layer is created with [`map_response`], see that function for more details.
-pub struct MapResponseLayer<F, T, R1, R2> {
+pub struct MapResponseLayer<F, T, R1, R2, A> {
     f: F,
-    _marker: PhantomData<fn(T, R1, R2)>,
+    _marker: PhantomData<fn(T, R1, R2, A)>,
 }
 
-impl<F, T, R1, R2> Clone for MapResponseLayer<F, T, R1, R2>
+impl<F, T, R1, R2, A> Clone for MapResponseLayer<F, T, R1, R2, A>
 where
     F: Clone,
 {
@@ -291,15 +301,15 @@ where
 ///     .route("/", get(handler))
 ///     .layer(map_response(append_header));
 /// ```
-pub fn map_response<F, T, R1, R2>(f: F) -> MapResponseLayer<F, T, R1, R2> {
+pub fn map_response<F, T, R1, R2, A>(f: F) -> MapResponseLayer<F, T, R1, R2, A> {
     MapResponseLayer {
         f,
         _marker: PhantomData,
     }
 }
 
-impl<S, F, T, R1, R2> Layer<S> for MapResponseLayer<F, T, R1, R2> {
-    type Service = MapResponse<S, F, T, R1, R2>;
+impl<S, F, T, R1, R2, A> Layer<S> for MapResponseLayer<F, T, R1, R2, A> {
+    type Service = MapResponse<S, F, T, R1, R2, A>;
 
     fn layer(self, service: S) -> Self::Service {
         MapResponse {
@@ -311,13 +321,13 @@ impl<S, F, T, R1, R2> Layer<S> for MapResponseLayer<F, T, R1, R2> {
 }
 
 /// [`Service`] implementation from [`MapResponseLayer`]
-pub struct MapResponse<S, F, T, R1, R2> {
+pub struct MapResponse<S, F, T, R1, R2, A> {
     service: S,
     f: F,
-    _marker: PhantomData<fn(T, R1, R2)>,
+    _marker: PhantomData<fn(T, R1, R2, A)>,
 }
 
-impl<S, F, T, R1, R2> Clone for MapResponse<S, F, T, R1, R2>
+impl<S, F, T, R1, R2, A> Clone for MapResponse<S, F, T, R1, R2, A>
 where
     S: Clone,
     F: Clone,
@@ -331,16 +341,21 @@ where
     }
 }
 
-impl<S, F, T, Req, R1, R2> Service<ServerContext, Req> for MapResponse<S, F, T, R1, R2>
+impl<S, F, T, Req, R1, R2, A> Service<ServerContext<A>, Req> for MapResponse<S, F, T, R1, R2, A>
 where
-    S: Service<ServerContext, Req, Response = R1> + Send + Sync,
-    F: for<'r> MiddlewareHandlerMapResponse<'r, T, R1, R2> + Sync,
+    S: Service<ServerContext<A>, Req, Response = R1> + Send + Sync,
+    F: for<'r> MiddlewareHandlerMapResponse<'r, T, R1, R2, A> + Sync,
     Req: Send,
+    A: Addr,
 {
     type Response = R2;
     type Error = S::Error;
 
-    async fn call(&self, cx: &mut ServerContext, req: Req) -> Result<Self::Response, Self::Error> {
+    async fn call(
+        &self,
+        cx: &mut ServerContext<A>,
+        req: Req,
+    ) -> Result<Self::Response, Self::Error> {
         let resp = self.service.call(cx, req).await?;
 
         Ok(self.f.handle(cx, resp).await)

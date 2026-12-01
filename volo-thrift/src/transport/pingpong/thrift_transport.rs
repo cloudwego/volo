@@ -3,6 +3,10 @@ use std::sync::{LazyLock, atomic::AtomicUsize};
 use pilota::thrift::{ApplicationException, ApplicationExceptionKind};
 use pin_project::pin_project;
 use tokio::io::{AsyncRead, AsyncWrite};
+use volo::net::{
+    Addr,
+    ext::{AsyncExt, ConnHandle},
+};
 
 use crate::{
     ClientError, EntryMessage, ThriftMessage,
@@ -14,31 +18,29 @@ use crate::{
 static TRANSPORT_ID_COUNTER: LazyLock<AtomicUsize> = LazyLock::new(|| AtomicUsize::new(0));
 
 #[pin_project]
-pub struct ThriftTransport<E: Encoder, D: Decoder> {
+pub struct ThriftTransport<E: Encoder, D: Decoder, H: ConnHandle> {
     write_half: WriteHalf<E>,
     read_half: ReadHalf<D>,
-    #[cfg(feature = "shmipc")]
-    shmipc_helper: volo::net::shmipc::ShmipcHelper,
+    /// Lifecycle handle of the underlying connection, taken from the read half before the codec
+    /// consumed it.
+    handle: H,
 }
 
-impl<E, D> ThriftTransport<E, D>
+impl<E, D, H> ThriftTransport<E, D, H>
 where
     E: Encoder,
     D: Decoder,
+    H: ConnHandle,
 {
-    pub fn new<
-        R: AsyncRead + Send + Sync + Unpin + 'static,
-        W: AsyncWrite + Send + Sync + Unpin + 'static,
+    pub fn new<MkC, R, W>(read_half: R, write_half: W, make_codec: MkC) -> Self
+    where
         MkC: MakeCodec<R, W, Decoder = D, Encoder = E>,
-    >(
-        read_half: R,
-        write_half: W,
-        make_codec: MkC,
-    ) -> Self {
+        R: AsyncRead + AsyncExt<Handle = H> + Send + Sync + Unpin + 'static,
+        W: AsyncWrite + Send + Sync + Unpin + 'static,
+    {
         let id = TRANSPORT_ID_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let handle = read_half.handle();
         let (encoder, decoder) = make_codec.make_codec(read_half, write_half);
-        #[cfg(feature = "shmipc")]
-        let shmipc_helper = decoder.shmipc_helper();
         Self {
             read_half: ReadHalf {
                 decoder,
@@ -50,8 +52,7 @@ where
                 id,
                 reusable: true,
             },
-            #[cfg(feature = "shmipc")]
-            shmipc_helper,
+            handle,
         }
     }
 
@@ -61,17 +62,23 @@ where
     }
 }
 
-impl<E, D> ThriftTransport<E, D>
+impl<E, D, H> ThriftTransport<E, D, H>
 where
     E: Encoder,
     D: Decoder,
+    H: ConnHandle,
 {
-    pub async fn send<Req: EntryMessage, Resp: EntryMessage>(
+    pub async fn send<A, Req, Resp>(
         &mut self,
-        cx: &mut ClientContext,
+        cx: &mut ClientContext<A>,
         msg: ThriftMessage<Req>,
         oneway: bool,
-    ) -> Result<Option<ThriftMessage<Resp>>, ClientError> {
+    ) -> Result<Option<ThriftMessage<Resp>>, ClientError>
+    where
+        A: Addr,
+        Req: EntryMessage,
+        Resp: EntryMessage,
+    {
         self.write_half.send(cx, msg).await?;
         if oneway {
             return Ok(None);
@@ -79,9 +86,9 @@ where
         self.read_half.try_next(cx).await
     }
 
-    #[cfg(feature = "shmipc")]
-    pub const fn shmipc_helper(&self) -> &volo::net::shmipc::ShmipcHelper {
-        &self.shmipc_helper
+    /// The lifecycle handle of the underlying connection.
+    pub const fn handle(&self) -> &H {
+        &self.handle
     }
 }
 
@@ -95,10 +102,14 @@ impl<D> ReadHalf<D>
 where
     D: Decoder,
 {
-    pub async fn try_next<T: EntryMessage>(
+    pub async fn try_next<A, T>(
         &mut self,
-        cx: &mut ClientContext,
-    ) -> Result<Option<ThriftMessage<T>>, ClientError> {
+        cx: &mut ClientContext<A>,
+    ) -> Result<Option<ThriftMessage<T>>, ClientError>
+    where
+        A: Addr,
+        T: EntryMessage,
+    {
         let thrift_msg = self.decoder.decode(cx).await.map_err(|e| {
             let mut e = e;
             e.append_msg(&format!(", cx: {cx:?}"));
@@ -154,15 +165,16 @@ where
     }
 }
 
-impl<E, D> Poolable for ThriftTransport<E, D>
+impl<E, D, H> Poolable for ThriftTransport<E, D, H>
 where
     E: Encoder,
     D: Decoder,
+    H: ConnHandle,
 {
     async fn reusable(&self) -> bool {
-        #[cfg(feature = "shmipc")]
-        if self.shmipc_helper.available() {
-            self.shmipc_helper.reuse().await;
+        // An inconsistent maker must not put a self-pooling connection into the outer pool.
+        // Reusability is a predicate; only a completed RPC may recycle the connection.
+        if self.handle.manages_own_pool() {
             return false;
         }
 

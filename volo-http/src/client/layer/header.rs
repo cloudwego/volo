@@ -10,6 +10,7 @@ use std::{error::Error, future::Future};
 
 use http::header::{self, HeaderName, HeaderValue};
 use motore::{layer::Layer, service::Service};
+use volo::net::Addr;
 
 use crate::{
     client::{Target, target::RemoteHost, utils::is_default_port},
@@ -131,15 +132,28 @@ pub struct HostService<S> {
     config: Host,
 }
 
-#[cfg(target_family = "unix")]
-const UDS_HOST: HeaderValue = HeaderValue::from_static("unix-domain-socket");
+/// The `Host` of a target that is a bare transport address whose text is no valid authority (a
+/// socket path, a session id).
+const ADDRESS_HOST: HeaderValue = HeaderValue::from_static("volo-http.address");
 
-pub(super) fn gen_host(target: &Target) -> Option<HeaderValue> {
+pub(super) fn gen_host<A>(target: &Target<A>) -> Option<HeaderValue>
+where
+    A: Addr,
+{
     let rt = match target {
         Target::None => return None,
         Target::Remote(rt) => rt,
-        #[cfg(target_family = "unix")]
-        Target::Local(_) => return Some(UDS_HOST.clone()),
+        // A transport address has no host name or port of its own. Its text is the `Host` when
+        // it is a valid authority (a socket address); a path or a session id is not, and a server
+        // would reject it, so those send a fixed placeholder (HTTP/2 does the same for the
+        // `:authority` pseudo-header).
+        Target::Address(addr) => {
+            let text = addr.to_string();
+            return Some(match text.parse::<http::uri::Authority>() {
+                Ok(_) => HeaderValue::from_str(&text).unwrap_or(ADDRESS_HOST),
+                Err(_) => ADDRESS_HOST,
+            });
+        }
     };
     let default_port = is_default_port(&rt.scheme, rt.port);
     match &rt.host {
@@ -171,16 +185,17 @@ pub(super) fn gen_host(target: &Target) -> Option<HeaderValue> {
     }
 }
 
-impl<B, S> Service<ClientContext, Request<B>> for HostService<S>
+impl<B, S, A> Service<ClientContext<A>, Request<B>> for HostService<S>
 where
-    S: Service<ClientContext, Request<B>>,
+    S: Service<ClientContext<A>, Request<B>>,
+    A: Addr,
 {
     type Response = S::Response;
     type Error = S::Error;
 
     fn call(
         &self,
-        cx: &mut ClientContext,
+        cx: &mut ClientContext<A>,
         mut req: Request<B>,
     ) -> impl Future<Output = Result<Self::Response, Self::Error>> + Send {
         match &self.config {
@@ -305,10 +320,33 @@ mod layer_header_tests {
         })
     }
 
+    /// A bare transport address is the `Host` only when its text is a valid authority.
+    #[test]
+    fn gen_host_for_address_targets() {
+        #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+        struct PathAddr;
+
+        impl std::fmt::Display for PathAddr {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("/run/app.sock")
+            }
+        }
+
+        let socket: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        assert_eq!(
+            gen_host(&Target::Address(socket)).unwrap(),
+            "127.0.0.1:8080"
+        );
+        assert_eq!(
+            gen_host(&Target::Address(PathAddr)).unwrap(),
+            "volo-http.address"
+        );
+    }
+
     #[test]
     fn gen_host_test() {
         // no host, no addr
-        assert_eq!(gen_host(&Target::None), None);
+        assert_eq!(gen_host::<std::net::SocketAddr>(&Target::None), None);
 
         // host with default port
         assert_eq!(

@@ -9,7 +9,9 @@ mod callopt;
 pub mod dns;
 mod meta;
 
-use std::{cell::RefCell, marker::PhantomData, sync::Arc, time::Duration};
+use std::{
+    any::Any, cell::RefCell, marker::PhantomData, net::SocketAddr, sync::Arc, time::Duration,
+};
 
 pub use callopt::CallOpt;
 pub use meta::MetaService;
@@ -18,13 +20,16 @@ use motore::{
     layer::{Identity, Layer, Stack},
     service::{BoxCloneService, Service},
 };
+use tokio::io::{AsyncRead, AsyncWrite};
 use volo::{
     FastStr,
     client::{MkClient, WithOptService},
     context::{Endpoint, Role, RpcInfo},
-    discovery::Discover,
     loadbalance::{MkLbLayer, random::WeightedRandomBalance},
-    net::Address,
+    net::{
+        Addr,
+        dial::{DefaultMakeTransport, MakeTransport},
+    },
 };
 
 use self::{dns::DnsResolver, layer::timeout::TimeoutLayer};
@@ -38,21 +43,23 @@ use crate::{
 pub mod layer;
 
 /// [`ClientBuilder`] provides a builder-like interface to construct a [`Client`].
-pub struct ClientBuilder<IL, OL, C, LB, T, U> {
+///
+/// `MkT` is the transport the client dials with. Its address type is the address type of the
+/// client's contexts, of its [`CallOpt`] and of its discovery; it defaults to the built-in TCP
+/// transport, whose addresses are [`SocketAddr`]s, and [`make_transport`](Self::make_transport)
+/// replaces it.
+pub struct ClientBuilder<IL, OL, C, LB, T, U, MkT: MakeTransport = DefaultMakeTransport> {
     http2_config: Http2Config,
     rpc_config: Config,
     callee_name: FastStr,
     caller_name: FastStr,
-    // Maybe address use Arc avoid memory alloc.
-    target: Option<Address>,
+    target: Option<MkT::Address>,
     inner_layer: IL,
     outer_layer: OL,
     mk_client: C,
     mk_lb: LB,
+    make_transport: MkT,
     _marker: PhantomData<fn(T, U)>,
-
-    #[cfg(feature = "__tls")]
-    tls_config: Option<volo::net::tls::ClientTlsConfig>,
 }
 
 impl<C, T, U>
@@ -60,7 +67,7 @@ impl<C, T, U>
         Identity,
         Identity,
         C,
-        LbConfig<WeightedRandomBalance<<DnsResolver as Discover>::Key>, DnsResolver>,
+        LbConfig<WeightedRandomBalance<FastStr, SocketAddr>, DnsResolver<SocketAddr>>,
         T,
         U,
     >
@@ -77,19 +84,116 @@ impl<C, T, U>
             outer_layer: Identity::new(),
             mk_client: service_client,
             mk_lb: LbConfig::new(WeightedRandomBalance::new(), DnsResolver::default()),
+            make_transport: DefaultMakeTransport::new(),
             _marker: PhantomData,
-
-            #[cfg(feature = "__tls")]
-            tls_config: None,
         }
     }
 }
 
-impl<IL, OL, C, LB, T, U, DISC> ClientBuilder<IL, OL, C, LbConfig<LB, DISC>, T, U> {
+impl<IL, OL, C, T, U, MkT>
+    ClientBuilder<
+        IL,
+        OL,
+        C,
+        LbConfig<WeightedRandomBalance<FastStr, MkT::Address>, DnsResolver<MkT::Address>>,
+        T,
+        U,
+        MkT,
+    >
+where
+    MkT: MakeTransport,
+{
+    /// Sets the transport the client dials with, and with it the client's address type.
+    ///
+    /// Call it before [`address`](Self::address), [`discover`](Self::discover) and
+    /// [`load_balance`](Self::load_balance): the default load-balance configuration (DNS
+    /// resolution of the callee name, weighted random selection) is re-typed for the new
+    /// transport's address type, a configuration set by hand is not. An address already set is
+    /// kept when the new transport has the same address type and rejected otherwise. It also
+    /// replaces a TLS layer added by `tls_config`, which therefore has to come after it.
+    ///
+    /// DNS resolution only fits an address type a resolved socket address converts into, such as
+    /// `Either<Other, SocketAddr>`. A client over another address type needs a load-balance
+    /// configuration of its own, for example
+    /// [`mk_load_balance`](Self::mk_load_balance)`(volo::loadbalance::DefaultLbConfig::new())`
+    /// with a fixed [`address`](Self::address).
+    #[allow(clippy::type_complexity)]
+    pub fn make_transport<NewMkT>(
+        self,
+        make_transport: NewMkT,
+    ) -> ClientBuilder<
+        IL,
+        OL,
+        C,
+        LbConfig<WeightedRandomBalance<FastStr, NewMkT::Address>, DnsResolver<NewMkT::Address>>,
+        T,
+        U,
+        NewMkT,
+    >
+    where
+        NewMkT: MakeTransport,
+    {
+        self.make_transport_with(make_transport, |target| {
+            let boxed: Box<dyn Any> = Box::new(target);
+            match boxed.downcast::<NewMkT::Address>() {
+                Ok(target) => *target,
+                Err(_) => panic!(
+                    "[VOLO] `make_transport` was called after `address`, with a transport whose \
+                     address type ({}) is not the previous one ({}); call `make_transport` first \
+                     and give the address in the new transport's type",
+                    std::any::type_name::<NewMkT::Address>(),
+                    std::any::type_name::<MkT::Address>(),
+                ),
+            }
+        })
+    }
+
+    /// Like [`make_transport`](Self::make_transport), but an address already set is converted
+    /// into the new transport's address type with `map` instead of having to be of that type
+    /// already. A wrapper that switches a client over to its own transport uses it to keep an
+    /// address given before the switch.
+    #[allow(clippy::type_complexity)]
+    pub fn make_transport_with<NewMkT>(
+        self,
+        make_transport: NewMkT,
+        map: impl FnOnce(MkT::Address) -> NewMkT::Address,
+    ) -> ClientBuilder<
+        IL,
+        OL,
+        C,
+        LbConfig<WeightedRandomBalance<FastStr, NewMkT::Address>, DnsResolver<NewMkT::Address>>,
+        T,
+        U,
+        NewMkT,
+    >
+    where
+        NewMkT: MakeTransport,
+    {
+        let target = self.target.map(map);
+        ClientBuilder {
+            http2_config: self.http2_config,
+            rpc_config: self.rpc_config,
+            callee_name: self.callee_name,
+            caller_name: self.caller_name,
+            target,
+            inner_layer: self.inner_layer,
+            outer_layer: self.outer_layer,
+            mk_client: self.mk_client,
+            mk_lb: LbConfig::new(WeightedRandomBalance::new(), DnsResolver::default()),
+            make_transport,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<IL, OL, C, LB, T, U, DISC, MkT> ClientBuilder<IL, OL, C, LbConfig<LB, DISC>, T, U, MkT>
+where
+    MkT: MakeTransport,
+{
     pub fn load_balance<NLB>(
         self,
         load_balance: NLB,
-    ) -> ClientBuilder<IL, OL, C, LbConfig<NLB, DISC>, T, U> {
+    ) -> ClientBuilder<IL, OL, C, LbConfig<NLB, DISC>, T, U, MkT> {
         ClientBuilder {
             http2_config: self.http2_config,
             rpc_config: self.rpc_config,
@@ -100,17 +204,15 @@ impl<IL, OL, C, LB, T, U, DISC> ClientBuilder<IL, OL, C, LbConfig<LB, DISC>, T, 
             outer_layer: self.outer_layer,
             mk_client: self.mk_client,
             mk_lb: self.mk_lb.load_balance(load_balance),
+            make_transport: self.make_transport,
             _marker: PhantomData,
-
-            #[cfg(feature = "__tls")]
-            tls_config: self.tls_config,
         }
     }
 
     pub fn discover<NDISC>(
         self,
         discover: NDISC,
-    ) -> ClientBuilder<IL, OL, C, LbConfig<LB, NDISC>, T, U> {
+    ) -> ClientBuilder<IL, OL, C, LbConfig<LB, NDISC>, T, U, MkT> {
         ClientBuilder {
             http2_config: self.http2_config,
             rpc_config: self.rpc_config,
@@ -121,15 +223,16 @@ impl<IL, OL, C, LB, T, U, DISC> ClientBuilder<IL, OL, C, LbConfig<LB, DISC>, T, 
             outer_layer: self.outer_layer,
             mk_client: self.mk_client,
             mk_lb: self.mk_lb.discover(discover),
+            make_transport: self.make_transport,
             _marker: PhantomData,
-
-            #[cfg(feature = "__tls")]
-            tls_config: self.tls_config,
         }
     }
 }
 
-impl<IL, OL, C, LB, T, U> ClientBuilder<IL, OL, C, LB, T, U> {
+impl<IL, OL, C, LB, T, U, MkT> ClientBuilder<IL, OL, C, LB, T, U, MkT>
+where
+    MkT: MakeTransport,
+{
     /// Sets the rpc timeout for the client.
     ///
     /// The default value is 1 second.
@@ -300,7 +403,10 @@ impl<IL, OL, C, LB, T, U> ClientBuilder<IL, OL, C, LB, T, U> {
         self
     }
 
-    pub fn mk_load_balance<NLB>(self, mk_load_balance: NLB) -> ClientBuilder<IL, OL, C, NLB, T, U> {
+    pub fn mk_load_balance<NLB>(
+        self,
+        mk_load_balance: NLB,
+    ) -> ClientBuilder<IL, OL, C, NLB, T, U, MkT> {
         ClientBuilder {
             http2_config: self.http2_config,
             rpc_config: self.rpc_config,
@@ -311,19 +417,20 @@ impl<IL, OL, C, LB, T, U> ClientBuilder<IL, OL, C, LB, T, U> {
             outer_layer: self.outer_layer,
             mk_client: self.mk_client,
             mk_lb: mk_load_balance,
+            make_transport: self.make_transport,
             _marker: PhantomData,
-
-            #[cfg(feature = "__tls")]
-            tls_config: self.tls_config,
         }
     }
 
-    /// Sets the address for the rpc call.
+    /// Sets the address for the rpc call, in the address type of the client's transport.
     ///
     /// If the address is set, the call will be sent to the address directly.
     ///
     /// The client will skip the discovery and loadbalance Service if this is set.
-    pub fn address<A: Into<Address>>(mut self, target: A) -> Self {
+    pub fn address<A>(mut self, target: A) -> Self
+    where
+        A: Into<MkT::Address>,
+    {
         self.target = Some(target.into());
         self
     }
@@ -344,7 +451,7 @@ impl<IL, OL, C, LB, T, U> ClientBuilder<IL, OL, C, LB, T, U> {
     pub fn layer_inner<Inner>(
         self,
         layer: Inner,
-    ) -> ClientBuilder<Stack<Inner, IL>, OL, C, LB, T, U> {
+    ) -> ClientBuilder<Stack<Inner, IL>, OL, C, LB, T, U, MkT> {
         ClientBuilder {
             http2_config: self.http2_config,
             rpc_config: self.rpc_config,
@@ -355,10 +462,8 @@ impl<IL, OL, C, LB, T, U> ClientBuilder<IL, OL, C, LB, T, U> {
             outer_layer: self.outer_layer,
             mk_client: self.mk_client,
             mk_lb: self.mk_lb,
+            make_transport: self.make_transport,
             _marker: self._marker,
-
-            #[cfg(feature = "__tls")]
-            tls_config: self.tls_config,
         }
     }
 
@@ -378,7 +483,7 @@ impl<IL, OL, C, LB, T, U> ClientBuilder<IL, OL, C, LB, T, U> {
     pub fn layer_inner_front<Inner>(
         self,
         layer: Inner,
-    ) -> ClientBuilder<Stack<IL, Inner>, OL, C, LB, T, U> {
+    ) -> ClientBuilder<Stack<IL, Inner>, OL, C, LB, T, U, MkT> {
         ClientBuilder {
             http2_config: self.http2_config,
             rpc_config: self.rpc_config,
@@ -389,10 +494,8 @@ impl<IL, OL, C, LB, T, U> ClientBuilder<IL, OL, C, LB, T, U> {
             outer_layer: self.outer_layer,
             mk_client: self.mk_client,
             mk_lb: self.mk_lb,
+            make_transport: self.make_transport,
             _marker: self._marker,
-
-            #[cfg(feature = "__tls")]
-            tls_config: self.tls_config,
         }
     }
 
@@ -412,7 +515,7 @@ impl<IL, OL, C, LB, T, U> ClientBuilder<IL, OL, C, LB, T, U> {
     pub fn layer_outer<Outer>(
         self,
         layer: Outer,
-    ) -> ClientBuilder<IL, Stack<Outer, OL>, C, LB, T, U> {
+    ) -> ClientBuilder<IL, Stack<Outer, OL>, C, LB, T, U, MkT> {
         ClientBuilder {
             http2_config: self.http2_config,
             rpc_config: self.rpc_config,
@@ -423,10 +526,8 @@ impl<IL, OL, C, LB, T, U> ClientBuilder<IL, OL, C, LB, T, U> {
             outer_layer: Stack::new(layer, self.outer_layer),
             mk_client: self.mk_client,
             mk_lb: self.mk_lb,
+            make_transport: self.make_transport,
             _marker: self._marker,
-
-            #[cfg(feature = "__tls")]
-            tls_config: self.tls_config,
         }
     }
 
@@ -446,7 +547,7 @@ impl<IL, OL, C, LB, T, U> ClientBuilder<IL, OL, C, LB, T, U> {
     pub fn layer_outer_front<Outer>(
         self,
         layer: Outer,
-    ) -> ClientBuilder<IL, Stack<OL, Outer>, C, LB, T, U> {
+    ) -> ClientBuilder<IL, Stack<OL, Outer>, C, LB, T, U, MkT> {
         ClientBuilder {
             http2_config: self.http2_config,
             rpc_config: self.rpc_config,
@@ -457,68 +558,103 @@ impl<IL, OL, C, LB, T, U> ClientBuilder<IL, OL, C, LB, T, U> {
             outer_layer: Stack::new(self.outer_layer, layer),
             mk_client: self.mk_client,
             mk_lb: self.mk_lb,
+            make_transport: self.make_transport,
             _marker: self._marker,
-
-            #[cfg(feature = "__tls")]
-            tls_config: self.tls_config,
         }
     }
 
-    /// Sets the [`ClientTlsConfig`][ClientTlsConfig] for the client.
+    /// Runs TLS over the client's transport, with the given
+    /// [`ClientTlsConfig`][ClientTlsConfig].
+    ///
+    /// The transport becomes a [`TlsMakeTransport`][TlsMakeTransport] over the current one; the
+    /// address type does not change. Call it once and after
+    /// [`make_transport`](Self::make_transport): a second call would run TLS inside TLS, and a
+    /// later `make_transport` replaces the TLS transport.
     ///
     /// [ClientTlsConfig]: volo::net::tls::ClientTlsConfig
+    /// [TlsMakeTransport]: volo::net::tls::TlsMakeTransport
     #[cfg(feature = "__tls")]
     #[cfg_attr(docsrs, doc(cfg(any(feature = "rustls", feature = "native-tls"))))]
-    pub fn tls_config(mut self, tls_config: volo::net::tls::ClientTlsConfig) -> Self {
-        self.tls_config = Some(tls_config);
-        self
+    pub fn tls_config(
+        self,
+        tls_config: volo::net::tls::ClientTlsConfig,
+    ) -> ClientBuilder<IL, OL, C, LB, T, U, volo::net::tls::TlsMakeTransport<MkT>>
+    where
+        MkT::Conn: AsyncRead + AsyncWrite + Unpin + Sync,
+    {
+        ClientBuilder {
+            http2_config: self.http2_config,
+            rpc_config: self.rpc_config,
+            callee_name: self.callee_name,
+            caller_name: self.caller_name,
+            target: self.target,
+            inner_layer: self.inner_layer,
+            outer_layer: self.outer_layer,
+            mk_client: self.mk_client,
+            mk_lb: self.mk_lb,
+            make_transport: volo::net::tls::TlsMakeTransport::with_transport(
+                self.make_transport,
+                tls_config,
+            ),
+            _marker: self._marker,
+        }
     }
 }
 
-impl<IL, OL, C, LB, T, U> ClientBuilder<IL, OL, C, LB, T, U>
+impl<IL, OL, C, LB, T, U, MkT> ClientBuilder<IL, OL, C, LB, T, U, MkT>
 where
-    C: MkClient<Client<BoxCloneService<ClientContext, Request<T>, Response<U>, Status>>>,
-    LB: MkLbLayer,
-    LB::Layer: Layer<IL::Service>,
-    <LB::Layer as Layer<IL::Service>>::Service:
-        Service<ClientContext, Request<T>, Response = Response<U>> + 'static + Send + Clone + Sync,
-    <<LB::Layer as Layer<IL::Service>>::Service as Service<ClientContext, Request<T>>>::Error:
-        Into<Status>,
-    IL: Layer<MetaService<ClientTransport<U>>>,
-    IL::Service:
-        Service<ClientContext, Request<T>, Response = Response<U>> + 'static + Send + Clone + Sync,
-    <IL::Service as Service<ClientContext, Request<T>>>::Error: Into<Status>,
-    OL:
-        Layer<
-            BoxCloneService<
-                ClientContext,
+    IL: Layer<MetaService<ClientTransport<U, MkT>>>,
+    IL::Service: Service<ClientContext<MkT::Address>, Request<T>, Response = Response<U>>
+        + 'static
+        + Send
+        + Clone
+        + Sync,
+    <IL::Service as Service<ClientContext<MkT::Address>, Request<T>>>::Error: Into<Status>,
+    OL: Layer<
+        BoxCloneService<
+            ClientContext<MkT::Address>,
+            Request<T>,
+            Response<U>,
+            <<LB::Layer as Layer<IL::Service>>::Service as Service<
+                ClientContext<MkT::Address>,
                 Request<T>,
-                Response<U>,
-                <<LB::Layer as Layer<IL::Service>>::Service as Service<
-                    ClientContext,
-                    Request<T>,
-                >>::Error,
-            >,
+            >>::Error,
         >,
-    OL::Service:
-        Service<ClientContext, Request<T>, Response = Response<U>> + 'static + Send + Clone + Sync,
-    <OL::Service as Service<ClientContext, Request<T>>>::Error: Send + Into<Status>,
+    >,
+    OL::Service: Service<ClientContext<MkT::Address>, Request<T>, Response = Response<U>>
+        + 'static
+        + Send
+        + Clone
+        + Sync,
+    <OL::Service as Service<ClientContext<MkT::Address>, Request<T>>>::Error: Send + Into<Status>,
+    C: MkClient<
+        Client<
+            BoxCloneService<ClientContext<MkT::Address>, Request<T>, Response<U>, Status>,
+            MkT::Address,
+        >,
+    >,
+    LB: MkLbLayer<MkT::Address>,
+    LB::Layer: Layer<IL::Service>,
+    <LB::Layer as Layer<IL::Service>>::Service: Service<ClientContext<MkT::Address>, Request<T>, Response = Response<U>>
+        + 'static
+        + Send
+        + Clone
+        + Sync,
+    <<LB::Layer as Layer<IL::Service>>::Service as Service<
+        ClientContext<MkT::Address>,
+        Request<T>,
+    >>::Error: Into<Status>,
     T: 'static + Send,
+    MkT: MakeTransport,
+    MkT::Conn: AsyncRead + AsyncWrite + Unpin,
 {
     /// Builds a new [`Client`].
     pub fn build(self) -> C::Target {
-        #[cfg(not(feature = "__tls"))]
-        let transport =
-            MetaService::new(ClientTransport::new(&self.http2_config, &self.rpc_config));
-        #[cfg(feature = "__tls")]
-        let transport = match self.tls_config {
-            Some(tls_config) => MetaService::new(ClientTransport::new_with_tls(
-                &self.http2_config,
-                &self.rpc_config,
-                tls_config,
-            )),
-            None => MetaService::new(ClientTransport::new(&self.http2_config, &self.rpc_config)),
-        };
+        let mut make_transport = self.make_transport;
+        make_transport.set_connect_timeout(self.rpc_config.connect_timeout);
+        make_transport.set_read_timeout(self.rpc_config.read_timeout);
+        make_transport.set_write_timeout(self.rpc_config.write_timeout);
+        let transport = MetaService::new(ClientTransport::new(&self.http2_config, make_transport));
 
         let transport = self.outer_layer.layer(BoxCloneService::new(
             self.mk_lb.make().layer(self.inner_layer.layer(transport)),
@@ -542,11 +678,11 @@ where
 
 #[derive(Debug)]
 /// A struct indicating the rpc configuration of the client.
-struct ClientInner {
+struct ClientInner<A> {
     callee_name: FastStr,
     caller_name: FastStr,
     rpc_config: Config,
-    target: Option<Address>,
+    target: Option<A>,
 }
 
 /// A client for a gRPC service.
@@ -554,18 +690,24 @@ struct ClientInner {
 /// `Client` is designed to "clone and use", so it's cheap to clone it.
 /// One important thing is that the `CallOpt` will not be cloned, because
 /// it's designed to be per-request.
+///
+/// `A` is the address type of the transport the client dials with; it defaults to [`SocketAddr`],
+/// the address of the built-in socket transport.
 #[derive(Clone)]
-pub struct Client<S> {
+pub struct Client<S, A: Addr = SocketAddr> {
     transport: S,
-    inner: Arc<ClientInner>,
+    inner: Arc<ClientInner<A>>,
 }
 
-impl<S> Client<S> {
-    pub fn make_cx(&self, path: &'static str) -> ClientContext {
+impl<S, A> Client<S, A>
+where
+    A: Addr,
+{
+    pub fn make_cx(&self, path: &'static str) -> ClientContext<A> {
         ClientContext::new(self.make_rpc_info(path))
     }
 
-    fn make_rpc_info(&self, method: &'static str) -> RpcInfo<Config> {
+    fn make_rpc_info(&self, method: &'static str) -> RpcInfo<Config, A> {
         let caller = Endpoint::new(self.inner.caller_name.clone());
         let mut callee = Endpoint::new(self.inner.callee_name.clone());
         if let Some(target) = &self.inner.target {
@@ -580,7 +722,7 @@ impl<S> Client<S> {
         )
     }
 
-    pub fn with_opt<Opt>(self, opt: Opt) -> Client<WithOptService<S, Opt>> {
+    pub fn with_opt<Opt>(self, opt: Opt) -> Client<WithOptService<S, Opt>, A> {
         Client {
             transport: WithOptService::new(self.transport, opt),
             inner: self.inner,
@@ -590,46 +732,46 @@ impl<S> Client<S> {
 
 macro_rules! impl_client {
     (($self: ident, &mut $cx:ident, $req: ident) => async move $e: tt ) => {
-        impl<S, Req: Send + 'static>
-            volo::service::Service<crate::context::ClientContext, Req> for Client<S>
+        impl<S, A, Req>
+            volo::service::Service<crate::context::ClientContext<A>, Req> for Client<S, A>
         where
             S: volo::service::Service<
-                    crate::context::ClientContext,
+                    crate::context::ClientContext<A>,
                     Req,
                     Error = crate::Status,
                 > + Sync
                 + Send
-                + 'static,
+                + 'static, A: volo::net::Addr, Req: Send + 'static,
         {
             type Response = S::Response;
             type Error = S::Error;
 
             async fn call(
                 &$self,
-                $cx: &mut crate::context::ClientContext,
+                $cx: &mut crate::context::ClientContext<A>,
                 $req: Req,
             ) -> Result<Self::Response, Self::Error> {
                 $e
             }
         }
 
-        impl<S, Req: Send + 'static>
-            volo::client::OneShotService<crate::context::ClientContext, Req> for Client<S>
+        impl<S, A, Req>
+            volo::client::OneShotService<crate::context::ClientContext<A>, Req> for Client<S, A>
         where
             S: volo::client::OneShotService<
-                    crate::context::ClientContext,
+                    crate::context::ClientContext<A>,
                     Req,
                     Error = crate::Status,
                 > + Sync
                 + Send
-                + 'static,
+                + 'static, A: volo::net::Addr, Req: Send + 'static,
         {
             type Response = S::Response;
             type Error = S::Error;
 
             async fn call(
                 $self,
-                $cx: &mut crate::context::ClientContext,
+                $cx: &mut crate::context::ClientContext<A>,
                 $req: Req,
             ) -> Result<Self::Response, Self::Error> {
                 $e

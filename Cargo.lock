@@ -823,7 +823,9 @@ dependencies = [
  "volo-gen",
  "volo-grpc",
  "volo-http",
+ "volo-shmipc",
  "volo-thrift",
+ "volo-unixsocket",
 ]
 
 [[package]]
@@ -4167,7 +4169,6 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "volo"
 version = "0.12.5"
 dependencies = [
- "arc-swap",
  "async-broadcast",
  "dashmap",
  "faststr",
@@ -4178,20 +4179,16 @@ dependencies = [
  "mur3",
  "native-tls",
  "nix",
- "once_cell",
  "pin-project",
  "rand 0.9.2",
  "rustls",
  "rustls-pemfile",
  "rustls-pki-types",
- "shmipc",
  "socket2 0.6.1",
  "thiserror 2.0.17",
  "tokio",
  "tokio-native-tls",
  "tokio-rustls",
- "tokio-stream",
- "tower 0.5.2",
  "tracing",
  "webpki-roots",
 ]
@@ -4296,8 +4293,6 @@ dependencies = [
  "pin-project",
  "rustc-hash 2.1.1",
  "tokio",
- "tokio-native-tls",
- "tokio-rustls",
  "tokio-stream",
  "tokio-util",
  "tonic",
@@ -4353,8 +4348,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.17",
  "tokio",
- "tokio-native-tls",
- "tokio-rustls",
  "tokio-test",
  "tokio-tungstenite",
  "tokio-util",
@@ -4367,6 +4360,25 @@ dependencies = [
 [[package]]
 name = "volo-macros"
 version = "0.12.0"
+
+[[package]]
+name = "volo-shmipc"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "bytes",
+ "futures",
+ "metainfo",
+ "motore",
+ "pilota",
+ "pin-project",
+ "shmipc",
+ "tokio",
+ "tracing",
+ "volo",
+ "volo-thrift",
+ "volo-unixsocket",
+]
 
 [[package]]
 name = "volo-thrift"
@@ -4396,6 +4408,20 @@ dependencies = [
  "tracing-subscriber",
  "volo",
  "volo-gen",
+]
+
+[[package]]
+name = "volo-unixsocket"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "metainfo",
+ "motore",
+ "pilota",
+ "tokio",
+ "tracing",
+ "volo",
+ "volo-thrift",
 ]
 
 [[package]]

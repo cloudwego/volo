@@ -44,9 +44,6 @@ pub mod multiservice;
 pub mod thrift;
 pub mod ttheader;
 
-#[cfg(feature = "shmipc")]
-const SHMIPC_DECODE_BUFFER_CAPACITY: usize = 512;
-
 /// Trait for encoding a [`ThriftMessage`] in place.
 ///
 /// [`ZeroCopyEncoder`] tries to encode a message without copying large data taking the advantage
@@ -121,8 +118,10 @@ pub struct DefaultEncoder<E, W> {
     linked_bytes: LinkedBytes,
 }
 
-impl<E: ZeroCopyEncoder, W: AsyncWrite + AsyncExt + Unpin + Send + Sync + 'static> Encoder
-    for DefaultEncoder<E, W>
+impl<E, W> Encoder for DefaultEncoder<E, W>
+where
+    E: ZeroCopyEncoder,
+    W: AsyncWrite + AsyncExt + Unpin + Send + Sync + 'static,
 {
     #[inline]
     async fn encode<Req: Send + EntryMessage, Cx: ThriftContext>(
@@ -207,16 +206,14 @@ impl<E: ZeroCopyEncoder, W: AsyncWrite + AsyncExt + Unpin + Send + Sync + 'stati
             .await
         {
             Ok(ready) => ready.is_read_closed() || ready.is_write_closed(),
+            // A transport that cannot observe readiness (TLS) reports `Unsupported`: the state of
+            // the connection is unknown, not closed, so it stays in the pool.
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => false,
             Err(e) => {
                 tracing::debug!("[VOLO] thrift codec write half ready error: {}", e);
                 true
             }
         }
-    }
-
-    #[cfg(feature = "shmipc")]
-    fn shmipc_helper(&self) -> volo::net::shmipc::ShmipcHelper {
-        self.writer.shmipc_helper()
     }
 }
 
@@ -225,32 +222,21 @@ pub struct DefaultDecoder<D, R> {
     reader: BufReader<R>,
 }
 
-impl<D: ZeroCopyDecoder, R: AsyncRead + AsyncExt + Unpin + Send + Sync + 'static> Decoder
-    for DefaultDecoder<D, R>
+impl<D, R> Decoder for DefaultDecoder<D, R>
+where
+    D: ZeroCopyDecoder,
+    R: AsyncRead + AsyncExt + Unpin + Send + Sync + 'static,
 {
     #[inline]
-    async fn decode<Msg: Send + EntryMessage, Cx: ThriftContext>(
+    async fn decode<Msg, Cx>(
         &mut self,
         cx: &mut Cx,
-    ) -> Result<Option<ThriftMessage<Msg>>, ThriftException> {
-        let buf = match self.reader.fill_buf().await {
-            Ok(buf) => buf,
-            Err(e) => {
-                #[cfg(feature = "shmipc")]
-                {
-                    if e.kind() == std::io::ErrorKind::UnexpectedEof
-                        && self.shmipc_helper().available()
-                    {
-                        tracing::trace!(
-                            "[VOLO] thrift codec decode message EOF (shmipc), rpcinfo: {:?}",
-                            cx.rpc_info()
-                        );
-                        return Ok(None);
-                    }
-                }
-                return Err(e.into());
-            }
-        };
+    ) -> Result<Option<ThriftMessage<Msg>>, ThriftException>
+    where
+        Msg: Send + EntryMessage,
+        Cx: ThriftContext,
+    {
+        let buf = self.reader.fill_buf().await?;
 
         if buf.is_empty() {
             tracing::trace!(
@@ -277,11 +263,6 @@ impl<D: ZeroCopyDecoder, R: AsyncRead + AsyncExt + Unpin + Send + Sync + 'static
         tracing::trace!("[VOLO] thrift codec decode message cost: {:?}", end - start);
 
         res
-    }
-
-    #[cfg(feature = "shmipc")]
-    fn shmipc_helper(&self) -> volo::net::shmipc::ShmipcHelper {
-        self.reader.shmipc_helper()
     }
 }
 
@@ -338,21 +319,17 @@ where
     R: AsyncRead + AsyncExt + Unpin + Send + Sync + 'static,
     W: AsyncWrite + AsyncExt + Unpin + Send + Sync + 'static,
 {
-    type Encoder = DefaultEncoder<MkZC::Encoder, W>;
     type Decoder = DefaultDecoder<MkZC::Decoder, R>;
+    type Encoder = DefaultEncoder<MkZC::Encoder, W>;
 
     #[inline]
     fn make_codec(&self, reader: R, writer: W) -> (Self::Encoder, Self::Decoder) {
         let (encoder, decoder) = self.make_zero_copy_codec.make_codec();
 
-        #[cfg(feature = "shmipc")]
-        let reader = if reader.is_shmipc() {
-            BufReader::with_capacity(SHMIPC_DECODE_BUFFER_CAPACITY, reader)
-        } else {
-            BufReader::new(reader)
+        let reader = match reader.read_buffer_hint() {
+            Some(capacity) => BufReader::with_capacity(capacity, reader),
+            None => BufReader::new(reader),
         };
-        #[cfg(not(feature = "shmipc"))]
-        let reader = BufReader::new(reader);
 
         (
             DefaultEncoder {
@@ -367,29 +344,27 @@ where
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "shmipc")]
     use std::{
         cell::RefCell,
         collections::VecDeque,
+        io,
+        pin::Pin,
         sync::{
             Arc, Mutex,
             atomic::{AtomicUsize, Ordering},
         },
-    };
-    use std::{
-        io,
-        pin::Pin,
         task::{Context, Poll},
     };
 
     use bytes::Bytes;
-    use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, ReadBuf};
-    #[cfg(feature = "shmipc")]
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, ReadBuf};
     use volo::context::RpcInfo;
 
     use super::*;
     use crate::ThriftMessage;
+
+    /// Read-buffer capacity a transport may ask for through `AsyncExt::read_buffer_hint`.
+    const HINTED_CAPACITY: usize = 512;
 
     #[test]
     fn test_mk_codec() {
@@ -400,14 +375,11 @@ mod tests {
 
     struct MockReader {
         eof_behavior: EofBehavior,
-        #[cfg(feature = "shmipc")]
-        shmipc_stream: Option<volo::net::shmipc::Stream>,
     }
 
     enum EofBehavior {
         EmptyBuffer,
         UnexpectedEof,
-        #[cfg(feature = "shmipc")]
         OtherError,
     }
 
@@ -423,7 +395,6 @@ mod tests {
                     io::ErrorKind::UnexpectedEof,
                     "unexpected eof",
                 ))),
-                #[cfg(feature = "shmipc")]
                 EofBehavior::OtherError => Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::ConnectionReset,
                     "connection reset",
@@ -440,7 +411,6 @@ mod tests {
                     io::ErrorKind::UnexpectedEof,
                     "unexpected eof",
                 ))),
-                #[cfg(feature = "shmipc")]
                 EofBehavior::OtherError => Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::ConnectionReset,
                     "connection reset",
@@ -452,23 +422,13 @@ mod tests {
     }
 
     impl volo::net::ext::AsyncExt for MockReader {
+        type Handle = ();
+
         async fn ready(&self, _interest: tokio::io::Interest) -> io::Result<tokio::io::Ready> {
             Ok(tokio::io::Ready::READABLE | tokio::io::Ready::WRITABLE)
         }
 
-        #[cfg(feature = "shmipc")]
-        fn is_shmipc(&self) -> bool {
-            self.shmipc_stream.is_some()
-        }
-
-        #[cfg(feature = "shmipc")]
-        fn shmipc_helper(&self) -> volo::net::shmipc::ShmipcHelper {
-            if let Some(stream) = &self.shmipc_stream {
-                stream.helper()
-            } else {
-                volo::net::shmipc::ShmipcHelper::none()
-            }
-        }
+        fn handle(&self) -> Self::Handle {}
     }
 
     /// A writer that discards everything written to it, used to drive the
@@ -502,43 +462,43 @@ mod tests {
     }
 
     impl volo::net::ext::AsyncExt for MockWriter {
+        type Handle = ();
+
         async fn ready(&self, _interest: tokio::io::Interest) -> io::Result<tokio::io::Ready> {
             Ok(tokio::io::Ready::READABLE | tokio::io::Ready::WRITABLE)
         }
 
-        #[cfg(feature = "shmipc")]
-        fn shmipc_helper(&self) -> volo::net::shmipc::ShmipcHelper {
-            volo::net::shmipc::ShmipcHelper::none()
-        }
+        fn handle(&self) -> Self::Handle {}
     }
 
-    #[cfg(feature = "shmipc")]
     struct CapabilityReader {
         data: Bytes,
         pos: usize,
         max_read_sizes: VecDeque<usize>,
-        is_shmipc: bool,
+        hint: Option<usize>,
         read_sizes: Arc<Mutex<Vec<usize>>>,
         capability_calls: Arc<AtomicUsize>,
-        helper_calls: Arc<AtomicUsize>,
+        handle_calls: Arc<AtomicUsize>,
     }
 
-    #[cfg(feature = "shmipc")]
     impl CapabilityReader {
-        fn new(data: Bytes, is_shmipc: bool, max_read_sizes: impl Into<VecDeque<usize>>) -> Self {
+        fn new(
+            data: Bytes,
+            hint: Option<usize>,
+            max_read_sizes: impl Into<VecDeque<usize>>,
+        ) -> Self {
             Self {
                 data,
                 pos: 0,
                 max_read_sizes: max_read_sizes.into(),
-                is_shmipc,
+                hint,
                 read_sizes: Arc::default(),
                 capability_calls: Arc::default(),
-                helper_calls: Arc::default(),
+                handle_calls: Arc::default(),
             }
         }
     }
 
-    #[cfg(feature = "shmipc")]
     impl AsyncRead for CapabilityReader {
         fn poll_read(
             self: Pin<&mut Self>,
@@ -563,27 +523,25 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "shmipc")]
     impl volo::net::ext::AsyncExt for CapabilityReader {
+        type Handle = ();
+
         async fn ready(&self, _interest: tokio::io::Interest) -> io::Result<tokio::io::Ready> {
             Ok(tokio::io::Ready::READABLE | tokio::io::Ready::WRITABLE)
         }
 
-        fn is_shmipc(&self) -> bool {
-            self.capability_calls.fetch_add(1, Ordering::Relaxed);
-            self.is_shmipc
+        fn handle(&self) -> Self::Handle {
+            self.handle_calls.fetch_add(1, Ordering::Relaxed);
         }
 
-        fn shmipc_helper(&self) -> volo::net::shmipc::ShmipcHelper {
-            self.helper_calls.fetch_add(1, Ordering::Relaxed);
-            volo::net::shmipc::ShmipcHelper::none()
+        fn read_buffer_hint(&self) -> Option<usize> {
+            self.capability_calls.fetch_add(1, Ordering::Relaxed);
+            self.hint
         }
     }
 
-    #[cfg(feature = "shmipc")]
     struct LargeProbeDecoder;
 
-    #[cfg(feature = "shmipc")]
     impl ZeroCopyDecoder for LargeProbeDecoder {
         fn decode<Msg: Send + EntryMessage, Cx: ThriftContext>(
             &mut self,
@@ -593,29 +551,26 @@ mod tests {
             Ok(None)
         }
 
-        async fn decode_async<
-            Msg: Send + EntryMessage,
-            Cx: ThriftContext,
-            R: AsyncRead + Unpin + Send + Sync,
-        >(
+        async fn decode_async<Msg, Cx, R>(
             &mut self,
             _cx: &mut Cx,
             reader: &mut BufReader<R>,
-        ) -> Result<Option<ThriftMessage<Msg>>, ThriftException> {
-            let buf = reader
-                .fill_buf_at_least(SHMIPC_DECODE_BUFFER_CAPACITY + 1)
-                .await?;
-            assert_eq!(buf.len(), SHMIPC_DECODE_BUFFER_CAPACITY + 1);
+        ) -> Result<Option<ThriftMessage<Msg>>, ThriftException>
+        where
+            Msg: Send + EntryMessage,
+            Cx: ThriftContext,
+            R: AsyncRead + Unpin + Send + Sync,
+        {
+            let buf = reader.fill_buf_at_least(HINTED_CAPACITY + 1).await?;
+            assert_eq!(buf.len(), HINTED_CAPACITY + 1);
             assert!(buf.iter().all(|byte| *byte == 0x5a));
             Ok(None)
         }
     }
 
-    #[cfg(feature = "shmipc")]
     #[derive(Clone)]
     struct MakeLargeProbeCodec;
 
-    #[cfg(feature = "shmipc")]
     impl MakeZeroCopyCodec for MakeLargeProbeCodec {
         type Encoder = thrift::ThriftCodec;
         type Decoder = LargeProbeDecoder;
@@ -671,14 +626,13 @@ mod tests {
     }
 
     impl volo::net::ext::AsyncExt for RecordingWriter {
+        type Handle = ();
+
         async fn ready(&self, _interest: tokio::io::Interest) -> io::Result<tokio::io::Ready> {
             Ok(tokio::io::Ready::READABLE | tokio::io::Ready::WRITABLE)
         }
 
-        #[cfg(feature = "shmipc")]
-        fn shmipc_helper(&self) -> volo::net::shmipc::ShmipcHelper {
-            volo::net::shmipc::ShmipcHelper::none()
-        }
+        fn handle(&self) -> Self::Handle {}
     }
 
     /// An [`EntryMessage`] carrying a single large binary field, so that
@@ -717,7 +671,7 @@ mod tests {
     }
 
     fn client_cx() -> crate::context::ClientContext {
-        crate::context::ClientContext::new(
+        crate::context::ClientContext::<std::net::SocketAddr>::new(
             1,
             RpcInfo::with_role(volo::context::Role::Client),
             pilota::thrift::TMessageType::Call,
@@ -840,15 +794,14 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "shmipc")]
     async fn encode_ttheader_frames(payloads: &[Bytes]) -> Bytes {
         let encoded = Arc::<Mutex<Vec<u8>>>::default();
         let writer = RecordingWriter(encoded.clone());
         let (mut encoder, _) = DefaultMakeCodec::default()
-            .make_codec(CapabilityReader::new(Bytes::new(), false, []), writer);
+            .make_codec(CapabilityReader::new(Bytes::new(), None, []), writer);
 
         for (index, payload) in payloads.iter().enumerate() {
-            let mut cx = crate::context::ClientContext::new(
+            let mut cx = crate::context::ClientContext::<std::net::SocketAddr>::new(
                 index as i32 + 1,
                 RpcInfo::with_role(volo::context::Role::Client),
                 pilota::thrift::TMessageType::Call,
@@ -861,101 +814,79 @@ mod tests {
         Bytes::from(encoded)
     }
 
-    #[cfg(feature = "shmipc")]
     #[tokio::test]
-    async fn test_make_codec_selects_reader_capacity_without_helper_probe() {
-        for (is_shmipc, expected_capacity) in
-            [(true, SHMIPC_DECODE_BUFFER_CAPACITY), (false, 8 * 1024)]
+    async fn test_make_codec_selects_reader_capacity_without_handle_probe() {
+        for (hint, expected_capacity) in
+            [(Some(HINTED_CAPACITY), HINTED_CAPACITY), (None, 8 * 1024)]
         {
-            let reader = CapabilityReader::new(Bytes::new(), is_shmipc, []);
+            let reader = CapabilityReader::new(Bytes::new(), hint, []);
             let read_sizes = reader.read_sizes.clone();
             let capability_calls = reader.capability_calls.clone();
-            let helper_calls = reader.helper_calls.clone();
+            let handle_calls = reader.handle_calls.clone();
 
             let (_, mut decoder) =
                 DefaultMakeCodec::buffered().make_codec(reader, RecordingWriter::default());
 
             assert_eq!(capability_calls.load(Ordering::Relaxed), 1);
-            assert_eq!(helper_calls.load(Ordering::Relaxed), 0);
+            assert_eq!(handle_calls.load(Ordering::Relaxed), 0);
             assert!(decoder.reader.fill_buf().await.unwrap().is_empty());
             assert_eq!(*read_sizes.lock().unwrap(), [expected_capacity]);
-            assert_eq!(helper_calls.load(Ordering::Relaxed), 0);
+            assert_eq!(handle_calls.load(Ordering::Relaxed), 0);
         }
     }
 
-    #[cfg(feature = "shmipc")]
-    #[test]
-    fn test_shmipc_capacity_covers_builtin_codec_probes() {
-        let max_probe = [
-            thrift::HEADER_DETECT_LENGTH,
-            framed::HEADER_DETECT_LENGTH,
-            ttheader::HEADER_DETECT_LENGTH,
-        ]
-        .into_iter()
-        .max()
-        .unwrap();
-        assert!(max_probe <= SHMIPC_DECODE_BUFFER_CAPACITY);
-    }
-
-    #[cfg(feature = "shmipc")]
     #[tokio::test]
-    async fn test_shmipc_reader_can_fill_its_full_capacity() {
-        let data = Bytes::from(vec![0x5a; SHMIPC_DECODE_BUFFER_CAPACITY]);
-        let reader = CapabilityReader::new(data.clone(), true, []);
+    async fn test_hinted_reader_can_fill_its_full_capacity() {
+        let data = Bytes::from(vec![0x5a; HINTED_CAPACITY]);
+        let reader = CapabilityReader::new(data.clone(), Some(HINTED_CAPACITY), []);
         let read_sizes = reader.read_sizes.clone();
         let (_, mut decoder) =
             DefaultMakeCodec::buffered().make_codec(reader, RecordingWriter::default());
 
         let buffered = decoder
             .reader
-            .fill_buf_at_least(SHMIPC_DECODE_BUFFER_CAPACITY)
+            .fill_buf_at_least(HINTED_CAPACITY)
             .await
             .unwrap();
         assert_eq!(buffered, data);
-        assert_eq!(*read_sizes.lock().unwrap(), [SHMIPC_DECODE_BUFFER_CAPACITY]);
+        assert_eq!(*read_sizes.lock().unwrap(), [HINTED_CAPACITY]);
     }
 
-    #[cfg(feature = "shmipc")]
     #[tokio::test]
-    async fn test_custom_decoder_can_probe_beyond_shmipc_initial_capacity() {
-        let data = Bytes::from(vec![0x5a; SHMIPC_DECODE_BUFFER_CAPACITY + 1]);
-        let reader = CapabilityReader::new(data, true, []);
+    async fn test_custom_decoder_can_probe_beyond_hinted_capacity() {
+        let data = Bytes::from(vec![0x5a; HINTED_CAPACITY + 1]);
+        let reader = CapabilityReader::new(data, Some(HINTED_CAPACITY), []);
         let (_, mut decoder) = DefaultMakeCodec::new(MakeLargeProbeCodec)
             .make_codec(reader, RecordingWriter::default());
-        let mut cx = crate::context::ServerContext::default();
+        let mut cx = crate::context::ServerContext::<std::net::SocketAddr>::default();
 
         let decoded: Result<Option<ThriftMessage<Bytes>>, _> = decoder.decode(&mut cx).await;
         assert!(decoded.unwrap().is_none());
     }
 
-    #[cfg(feature = "shmipc")]
     #[tokio::test]
-    async fn test_shmipc_capacity_uses_cache_then_direct_read_for_ttheader_frames() {
+    async fn test_hinted_capacity_uses_cache_then_direct_read_for_ttheader_frames() {
         metainfo::METAINFO
             .scope(RefCell::new(metainfo::MetaInfo::default()), async {
                 let payloads = [Bytes::from(vec![0x31; 2048]), Bytes::from(vec![0x72; 1024])];
                 let encoded = encode_ttheader_frames(&payloads).await;
-                let reader = CapabilityReader::new(encoded, true, [3, 2, 1]);
+                let reader = CapabilityReader::new(encoded, Some(HINTED_CAPACITY), [3, 2, 1]);
                 let read_sizes = reader.read_sizes.clone();
-                let helper_calls = reader.helper_calls.clone();
+                let handle_calls = reader.handle_calls.clone();
                 let (_, mut decoder) =
                     DefaultMakeCodec::default().make_codec(reader, RecordingWriter::default());
 
                 for expected in payloads {
-                    let mut cx = crate::context::ServerContext::default();
+                    let mut cx = crate::context::ServerContext::<std::net::SocketAddr>::default();
                     let decoded: ThriftMessage<Bytes> =
                         decoder.decode(&mut cx).await.unwrap().unwrap();
                     assert_eq!(decoded.data.unwrap(), expected);
                 }
 
                 let read_sizes = read_sizes.lock().unwrap();
-                assert_eq!(read_sizes[0], SHMIPC_DECODE_BUFFER_CAPACITY);
-                assert!(
-                    read_sizes
-                        .iter()
-                        .any(|size| *size > SHMIPC_DECODE_BUFFER_CAPACITY)
-                );
-                assert_eq!(helper_calls.load(Ordering::Relaxed), 0);
+                assert_eq!(read_sizes[0], HINTED_CAPACITY);
+                assert!(read_sizes.iter().any(|size| *size > HINTED_CAPACITY));
+                assert_eq!(handle_calls.load(Ordering::Relaxed), 0);
             })
             .await;
     }
@@ -964,15 +895,13 @@ mod tests {
     async fn test_decode_empty_buffer_returns_none() {
         let reader = MockReader {
             eof_behavior: EofBehavior::EmptyBuffer,
-            #[cfg(feature = "shmipc")]
-            shmipc_stream: None,
         };
         let mut decoder = DefaultDecoder {
             decoder: thrift::MakeThriftCodec::default().make_codec().1,
             reader: BufReader::new(reader),
         };
 
-        let mut cx = crate::context::ClientContext::new(
+        let mut cx = crate::context::ClientContext::<std::net::SocketAddr>::new(
             1,
             RpcInfo::with_role(volo::context::Role::Client),
             pilota::thrift::TMessageType::Call,
@@ -987,15 +916,13 @@ mod tests {
     async fn test_decode_unexpected_eof_returns_error() {
         let reader = MockReader {
             eof_behavior: EofBehavior::UnexpectedEof,
-            #[cfg(feature = "shmipc")]
-            shmipc_stream: None,
         };
         let mut decoder = DefaultDecoder {
             decoder: thrift::MakeThriftCodec::default().make_codec().1,
             reader: BufReader::new(reader),
         };
 
-        let mut cx = crate::context::ClientContext::new(
+        let mut cx = crate::context::ClientContext::<std::net::SocketAddr>::new(
             1,
             RpcInfo::with_role(volo::context::Role::Client),
             pilota::thrift::TMessageType::Call,
@@ -1007,234 +934,23 @@ mod tests {
         assert!(err.to_string().contains("unexpected eof"));
     }
 
-    #[cfg(feature = "shmipc")]
-    static SHMIPC_TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-    #[cfg(feature = "shmipc")]
-    struct ShmipcTestEnv {
-        path: std::path::PathBuf,
-    }
-
-    #[cfg(feature = "shmipc")]
-    impl ShmipcTestEnv {
-        fn next_socket_path() -> std::path::PathBuf {
-            let id = SHMIPC_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-            std::env::temp_dir().join(format!(
-                "volo_shmipc_test_{}_{}.sock",
-                std::process::id(),
-                id
-            ))
-        }
-
-        async fn new() -> (Self, volo::net::shmipc::Stream) {
-            use std::os::unix::net::SocketAddr;
-
-            use motore::service::UnaryService;
-            use volo::net::shmipc::{
-                Listener,
-                addr::{Address, ShmipcMakeTransport},
-            };
-
-            let path = Self::next_socket_path();
-            let _ = std::fs::remove_file(&path);
-
-            let addr_val = SocketAddr::from_pathname(&path).expect("failed to create socket addr");
-            let addr = Address::from(addr_val);
-            let mut listener = Listener::listen(addr.clone(), None)
-                .await
-                .expect("failed to listen on shmipc socket");
-
-            tokio::spawn(async move { while let Ok(_stream) = listener.accept().await {} });
-
-            let svc = ShmipcMakeTransport::new();
-            let stream = svc
-                .call(addr)
-                .await
-                .expect("failed to connect to shmipc listener");
-
-            (Self { path }, stream)
-        }
-
-        async fn new_with_data(
-            data: Bytes,
-            write_sizes: Vec<usize>,
-        ) -> (
-            Self,
-            volo::net::shmipc::Stream,
-            tokio::task::JoinHandle<io::Result<()>>,
-        ) {
-            use std::os::unix::net::SocketAddr;
-
-            use motore::service::UnaryService;
-            use volo::net::shmipc::{
-                Listener,
-                addr::{Address, ShmipcMakeTransport},
-            };
-
-            let path = Self::next_socket_path();
-            let _ = std::fs::remove_file(&path);
-
-            let addr_val = SocketAddr::from_pathname(&path).expect("failed to create socket addr");
-            let addr = Address::from(addr_val);
-            let mut listener = Listener::listen(addr.clone(), None)
-                .await
-                .expect("failed to listen on shmipc socket");
-
-            let server = tokio::spawn(async move {
-                let mut stream = listener.accept().await?;
-                let mut open_marker = [0; 1];
-                stream.read_exact(&mut open_marker).await?;
-                let mut offset = 0;
-                for write_size in write_sizes {
-                    let end = (offset + write_size).min(data.len());
-                    if end == offset {
-                        continue;
-                    }
-                    stream.write_all(&data[offset..end]).await?;
-                    stream.flush().await?;
-                    offset = end;
-                    tokio::task::yield_now().await;
-                }
-                if offset < data.len() {
-                    stream.write_all(&data[offset..]).await?;
-                    stream.flush().await?;
-                }
-                stream.shutdown().await?;
-                Ok(())
-            });
-
-            let svc = ShmipcMakeTransport::new();
-            let mut stream = svc
-                .call(addr)
-                .await
-                .expect("failed to connect to shmipc listener");
-            stream
-                .write_all(&[0])
-                .await
-                .expect("failed to open shmipc stream");
-            stream
-                .flush()
-                .await
-                .expect("failed to flush shmipc stream open marker");
-
-            (Self { path }, stream, server)
-        }
-    }
-
-    #[cfg(feature = "shmipc")]
-    impl Drop for ShmipcTestEnv {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-
-    #[cfg(all(feature = "shmipc", target_os = "linux"))]
     #[tokio::test]
-    async fn test_builtin_shmipc_capability_propagates_through_split_and_bufreader() {
-        let (_env, stream) = ShmipcTestEnv::new().await;
-        let conn: volo::net::conn::Conn = stream.into();
-
-        assert!(conn.is_shmipc());
-        assert!(conn.shmipc_helper().available());
-
-        let (reader, writer) = conn.stream.into_split();
-        assert!(reader.is_shmipc());
-        assert!(writer.is_shmipc());
-
-        let reader = BufReader::new(reader);
-        assert!(reader.is_shmipc());
-        assert!(reader.shmipc_helper().available());
-    }
-
-    #[cfg(all(feature = "shmipc", target_os = "linux"))]
-    #[tokio::test]
-    async fn test_real_shmipc_decodes_consecutive_ttheader_frames_without_pinning_slices() {
-        metainfo::METAINFO
-            .scope(RefCell::new(metainfo::MetaInfo::default()), async {
-                tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                    let payloads = [Bytes::from(vec![0x19; 2048]), Bytes::from(vec![0xa7; 1024])];
-                    let encoded = encode_ttheader_frames(&payloads).await;
-                    let (_env, stream, server) =
-                        ShmipcTestEnv::new_with_data(encoded, vec![3, 2, 1, 700, 17]).await;
-
-                    let conn: volo::net::conn::Conn = stream.into();
-                    assert!(conn.is_shmipc());
-                    let (reader, writer) = conn.stream.into_split();
-                    let (_encoder, mut decoder) =
-                        DefaultMakeCodec::default().make_codec(reader, writer);
-                    let helper = decoder.shmipc_helper();
-                    assert!(helper.available());
-
-                    let mut decoded_payloads = Vec::new();
-                    for expected in &payloads {
-                        let mut cx = crate::context::ServerContext::default();
-                        let decoded: ThriftMessage<Bytes> =
-                            decoder.decode(&mut cx).await.unwrap().unwrap();
-                        let decoded = decoded.data.unwrap();
-                        assert_eq!(&decoded, expected);
-                        decoded_payloads.push(decoded);
-                    }
-
-                    server.await.unwrap().unwrap();
-                    helper.release_read_and_reuse();
-                    assert_eq!(decoded_payloads, payloads);
-                })
-                .await
-                .expect("real shmipc decode timed out");
-            })
-            .await;
-    }
-
-    #[cfg(all(feature = "shmipc", target_os = "linux"))]
-    #[tokio::test]
-    async fn test_decode_unexpected_eof_returns_none_when_shmipc_available() {
-        let (_env, stream) = ShmipcTestEnv::new().await;
-
-        let reader = MockReader {
-            eof_behavior: EofBehavior::UnexpectedEof,
-            shmipc_stream: Some(stream),
-        };
-
-        let mut decoder = DefaultDecoder {
-            decoder: thrift::MakeThriftCodec::default().make_codec().1,
-            reader: BufReader::new(reader),
-        };
-
-        let mut cx = crate::context::ClientContext::new(
-            1,
-            RpcInfo::with_role(volo::context::Role::Client),
-            pilota::thrift::TMessageType::Call,
-        );
-
-        let result: Result<Option<ThriftMessage<Bytes>>, _> = decoder.decode(&mut cx).await;
-
-        assert!(result.is_ok());
-        assert!(result.unwrap().is_none());
-    }
-
-    #[cfg(all(feature = "shmipc", target_os = "linux"))]
-    #[tokio::test]
-    async fn test_decode_other_error_returns_error_when_shmipc_available() {
-        let (_env, stream) = ShmipcTestEnv::new().await;
-
+    async fn test_decode_other_error_returns_error() {
         let reader = MockReader {
             eof_behavior: EofBehavior::OtherError,
-            shmipc_stream: Some(stream),
         };
-
         let mut decoder = DefaultDecoder {
             decoder: thrift::MakeThriftCodec::default().make_codec().1,
             reader: BufReader::new(reader),
         };
 
-        let mut cx = crate::context::ClientContext::new(
+        let mut cx = crate::context::ClientContext::<std::net::SocketAddr>::new(
             1,
             RpcInfo::with_role(volo::context::Role::Client),
             pilota::thrift::TMessageType::Call,
         );
 
         let result: Result<Option<ThriftMessage<Bytes>>, _> = decoder.decode(&mut cx).await;
-
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(err.to_string().contains("connection reset"));

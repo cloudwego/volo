@@ -379,6 +379,7 @@ each other, releasing new versions to crates.io can involve some complexities.
 When releasing a new version of a crate, follow these steps:
 
 1. Publish the new version to crates.io follow this order: `volo-macros`, `volo`,
-   `volo-build`, `volo-cli`, `volo-thrift`, `volo-grpc`.
+   `volo-shmipc`, `volo-unixsocket`, `volo-build`, `volo-cli`, `volo-thrift`, `volo-grpc`,
+   `volo-http`.
 2. **Bump the version.** After releasing all the crates, update the
    `version` field in `Cargo.toml` to a new version.

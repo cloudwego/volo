@@ -1,4 +1,4 @@
-use std::{io, marker::PhantomData};
+use std::{io, marker::PhantomData, sync::Arc};
 
 use bytes::Bytes;
 use http::{
@@ -9,10 +9,11 @@ use http_body::Frame;
 use http_body_util::StreamBody;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use motore::Service;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tower::{Service as TowerService, util::ServiceExt};
-use volo::net::Address;
+use volo::net::dial::{DefaultMakeTransport, MakeTransport};
 
-use super::connect::Connector;
+use super::connect::{AddrRegistry, Connector};
 use crate::{
     Code, Request, Response, Status,
     body::boxed,
@@ -21,38 +22,46 @@ use crate::{
         compression::{ACCEPT_ENCODING_HEADER, ENCODING_HEADER},
         decode::Kind,
     },
-    context::{ClientContext, Config},
+    context::ClientContext,
 };
 
 /// A simple wrapper of [`hyper_util::client::legacy::Client`] that implements [`Service`]
 /// to make outgoing requests.
+///
+/// `MkT` is the transport the connections are dialed with; the service runs over contexts of its
+/// address type.
 #[allow(clippy::type_complexity)]
-pub struct ClientTransport<U> {
+pub struct ClientTransport<U, MkT: MakeTransport = DefaultMakeTransport> {
     http_client: hyper_util::client::legacy::Client<
-        Connector,
+        Connector<MkT>,
         StreamBody<crate::BoxStream<'static, Result<Frame<Bytes>, crate::Status>>>,
     >,
+    registry: Arc<AddrRegistry<MkT::Address>>,
     _marker: PhantomData<fn(U)>,
 }
 
-impl<U> Clone for ClientTransport<U> {
+impl<U, MkT> Clone for ClientTransport<U, MkT>
+where
+    MkT: MakeTransport,
+{
     fn clone(&self) -> Self {
         Self {
             http_client: self.http_client.clone(),
+            registry: Arc::clone(&self.registry),
             _marker: self._marker,
         }
     }
 }
 
-impl<U> ClientTransport<U> {
-    /// Creates a new [`ClientTransport`] by setting the underlying connection
-    /// with the given config.
-    pub fn new(http2_config: &Http2Config, rpc_config: &Config) -> Self {
-        let config = volo::net::dial::Config::new(
-            rpc_config.connect_timeout,
-            rpc_config.read_timeout,
-            rpc_config.write_timeout,
-        );
+impl<U, MkT> ClientTransport<U, MkT>
+where
+    MkT: MakeTransport,
+    MkT::Conn: AsyncRead + AsyncWrite + Unpin,
+{
+    /// Creates a new [`ClientTransport`] that dials with `make_transport`, with the given HTTP/2
+    /// configuration.
+    pub fn new(http2_config: &Http2Config, make_transport: MkT) -> Self {
+        let registry = Arc::new(AddrRegistry::new());
         let http_client = hyper_util::client::legacy::Client::builder(TokioExecutor::new())
             .timer(TokioTimer::new())
             .http2_only(true)
@@ -65,60 +74,30 @@ impl<U> ClientTransport<U> {
             .http2_keep_alive_while_idle(http2_config.http2_keepalive_while_idle)
             .http2_max_concurrent_reset_streams(http2_config.max_concurrent_reset_streams)
             .http2_max_send_buf_size(http2_config.max_send_buf_size)
-            .build(Connector::new(Some(config)));
+            .build(Connector::new(make_transport, Arc::clone(&registry)));
 
         ClientTransport {
             http_client,
-            _marker: PhantomData,
-        }
-    }
-
-    #[cfg(feature = "__tls")]
-    #[cfg_attr(docsrs, doc(cfg(any(feature = "rustls", feature = "native-tls"))))]
-    pub fn new_with_tls(
-        http2_config: &Http2Config,
-        rpc_config: &Config,
-        tls_config: volo::net::tls::ClientTlsConfig,
-    ) -> Self {
-        let config = volo::net::dial::Config::new(
-            rpc_config.connect_timeout,
-            rpc_config.read_timeout,
-            rpc_config.write_timeout,
-        );
-        let http_client = hyper_util::client::legacy::Client::builder(TokioExecutor::new())
-            .timer(TokioTimer::new())
-            .http2_only(true)
-            .http2_initial_stream_window_size(http2_config.init_stream_window_size)
-            .http2_initial_connection_window_size(http2_config.init_connection_window_size)
-            .http2_max_frame_size(http2_config.max_frame_size)
-            .http2_adaptive_window(http2_config.adaptive_window)
-            .http2_keep_alive_interval(http2_config.http2_keepalive_interval)
-            .http2_keep_alive_timeout(http2_config.http2_keepalive_timeout)
-            .http2_keep_alive_while_idle(http2_config.http2_keepalive_while_idle)
-            .http2_max_concurrent_reset_streams(http2_config.max_concurrent_reset_streams)
-            .http2_max_send_buf_size(http2_config.max_send_buf_size)
-            .build(Connector::new_with_tls(Some(config), tls_config));
-
-        ClientTransport {
-            http_client,
+            registry,
             _marker: PhantomData,
         }
     }
 }
 
-impl<T, U> Service<ClientContext, Request<T>> for ClientTransport<U>
+impl<T, U, MkT> Service<ClientContext<MkT::Address>, Request<T>> for ClientTransport<U, MkT>
 where
     T: crate::message::SendEntryMessage + Send + 'static,
     U: crate::message::RecvEntryMessage + 'static,
+    MkT: MakeTransport,
+    MkT::Conn: AsyncRead + AsyncWrite + Unpin,
 {
     type Response = Response<U>;
-
     type Error = Status;
 
     #[cfg_attr(not(feature = "compress"), allow(unused_variables))]
     async fn call(
         &self,
-        cx: &mut ClientContext,
+        cx: &mut ClientContext<MkT::Address>,
         volo_req: Request<T>,
     ) -> Result<Self::Response, Self::Error> {
         let mut http_client = self.http_client.clone();
@@ -127,6 +106,12 @@ where
         let target = cx.rpc_info.callee().address().ok_or_else(|| {
             io::Error::new(std::io::ErrorKind::InvalidData, "address is required")
         })?;
+        // Pools the connection to the target under the URI authority hyper's client sees, for as
+        // long as this request is in flight.
+        let registration = self
+            .registry
+            .register(target)
+            .map_err(|err| Status::from_error(err.into()))?;
 
         let (metadata, extensions, message) = volo_req.into_parts();
         let path = cx.rpc_info.method();
@@ -144,7 +129,7 @@ where
         let mut req = http::Request::builder()
             .version(http::Version::HTTP_2)
             .method(http::Method::POST)
-            .uri(build_uri(target.clone(), path))
+            .uri(build_uri(registration.authority(), path)?)
             .extension(extensions)
             .body(body)
             .map_err(|err| Status::from_error(err.into()))?;
@@ -180,6 +165,8 @@ where
             .map_err(|err| Status::from_error(err.into()))?;
 
         cx.stats.record_make_transport_end_at();
+        // The connection is established (or has failed) once the response headers are in.
+        drop(registration);
 
         let status_code = resp.status();
         let headers = resp.headers();
@@ -214,29 +201,13 @@ where
     }
 }
 
-fn build_uri(addr: Address, path: &str) -> hyper::Uri {
-    match addr {
-        Address::Ip(ip) => hyper::Uri::builder()
-            .scheme(http::uri::Scheme::HTTP)
-            .authority(ip.to_string())
-            .path_and_query(path)
-            .build()
-            .expect("fail to build ip uri"),
-        #[cfg(target_family = "unix")]
-        Address::Unix(unix) => hyper::Uri::builder()
-            .scheme("http+unix")
-            .authority(hex::encode(
-                unix.as_pathname()
-                    .expect("target address is an invalid unix socket")
-                    .to_string_lossy()
-                    .as_bytes(),
-            ))
-            .path_and_query(path)
-            .build()
-            .expect("fail to build unix uri"),
-        #[allow(unreachable_patterns)]
-        _ => unimplemented!("unsupported type of address"),
-    }
+fn build_uri(authority: &str, path: &str) -> Result<hyper::Uri, Status> {
+    hyper::Uri::builder()
+        .scheme(http::uri::Scheme::HTTP)
+        .authority(authority)
+        .path_and_query(path)
+        .build()
+        .map_err(|err| Status::from_error(err.into()))
 }
 
 #[cfg(test)]
@@ -244,29 +215,21 @@ mod tests {
 
     #[test]
     fn test_build_uri_ip() {
-        let addr = "127.0.0.1:8000".parse::<std::net::SocketAddr>().unwrap();
         let path = "/path?query=1";
         let uri = "http://127.0.0.1:8000/path?query=1"
             .parse::<hyper::Uri>()
             .unwrap();
-        assert_eq!(super::build_uri(volo::net::Address::from(addr), path), uri);
+        assert_eq!(super::build_uri("127.0.0.1:8000", path).unwrap(), uri);
     }
 
-    #[cfg(target_family = "unix")]
     #[test]
-    fn test_build_uri_unix() {
-        let addr = "/tmp/rpc.sock".parse::<std::path::PathBuf>().unwrap();
+    fn test_build_uri_hex_authority() {
         let path = "/path?query=1";
-        let uri = "http+unix://2f746d702f7270632e736f636b/path?query=1"
+        let uri = "http://2f746d702f7270632e736f636b/path?query=1"
             .parse::<hyper::Uri>()
             .unwrap();
         assert_eq!(
-            super::build_uri(
-                volo::net::Address::from(
-                    std::os::unix::net::SocketAddr::from_pathname(addr).unwrap()
-                ),
-                path
-            ),
+            super::build_uri("2f746d702f7270632e736f636b", path).unwrap(),
             uri
         );
     }
