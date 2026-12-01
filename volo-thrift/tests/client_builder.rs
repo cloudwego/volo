@@ -1,6 +1,6 @@
 //! The client builder's configuration paths over real sockets: discovery and load balancing in
 //! either order, the default load-balance configuration with the other knobs, the transport
-//! switch, and the fallback settings `build` warns about and ignores.
+//! switch, and the fallback settings `build` reports or ignores.
 
 use std::{net::SocketAddr, time::Duration};
 
@@ -130,8 +130,8 @@ async fn make_transport_rejects_an_address_of_another_type() {
         ));
 }
 
-/// `build` warns when the client's address is not the fallback's primary: requests to that
-/// address never fall back, so they fail to connect.
+/// `build` notes (at debug level) when the client's address is not the fallback's primary: requests
+/// to that address never fall back, so they fail to connect.
 #[tokio::test]
 async fn a_fallback_covers_only_requests_addressed_to_its_primary() {
     let fallback = Server::start().await;

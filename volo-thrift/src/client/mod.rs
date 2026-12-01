@@ -823,9 +823,10 @@ where
         });
         if let (Some(address), Some((primary, _))) = (&self.address, &fallback) {
             if address != primary {
-                tracing::warn!(
-                    "[VOLO] fallback is configured for {primary} but the client's address is \
-                     {address}; requests to {address} will not fall back"
+                tracing::debug!(
+                    "[VOLO] fallback is configured for {primary} while the client's address is \
+                     {address}; requests that reach the transport addressed to {address} will not \
+                     fall back"
                 );
             }
         }
