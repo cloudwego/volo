@@ -245,7 +245,13 @@ impl ConfigBuilder {
 
     fn read_config(&self) -> anyhow::Result<model::SingleConfig> {
         match File::open(&self.filename) {
-            Result::Ok(mut file) => Ok(read_config_from_file(&mut file)?),
+            Result::Ok(mut file) => {
+                // Read-only opens can succeed for directories, including zero-length ones.
+                if file.metadata()?.is_dir() {
+                    return Err(std::io::Error::from(ErrorKind::IsADirectory).into());
+                }
+                Ok(read_config_from_file(&mut file)?)
+            }
             Err(error) => {
                 let parent = self
                     .filename
@@ -545,6 +551,74 @@ mod tests {
             );
         }
         assert!(!dir.path().join("missing").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_returns_io_error_for_directory_and_symlink() {
+        let dir = tempdir().unwrap();
+        let link_path = dir.path().join("directory-link");
+        std::os::unix::fs::symlink(dir.path(), &link_path).unwrap();
+
+        for config_path in [dir.path().to_path_buf(), link_path] {
+            let error = ConfigBuilder::new(config_path)
+                .out_dir(dir.path().join("out"))
+                .write()
+                .unwrap_err();
+
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::IsADirectory,
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_missing_config_in_read_only_directory_does_not_create_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let source_dir = dir.path().join("source");
+        fs::create_dir(&source_dir).unwrap();
+        let original_permissions = fs::metadata(&source_dir).unwrap().permissions();
+        fs::set_permissions(&source_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let result = ConfigBuilder::new(source_dir.join("volo.yml"))
+            .out_dir(dir.path().join("out"))
+            .write();
+        let source_permissions = fs::metadata(&source_dir).unwrap().permissions();
+        fs::set_permissions(&source_dir, original_permissions).unwrap();
+
+        result.unwrap();
+        assert_eq!(source_permissions.mode() & 0o777, 0o555);
+        assert_eq!(fs::read_dir(&source_dir).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_reads_symlink_to_read_only_config() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let config_path = dir.path().join("volo.yml");
+        let link_path = dir.path().join("config-link");
+        let config = "entries: {}\n";
+        fs::write(&config_path, config).unwrap();
+        std::os::unix::fs::symlink(&config_path, &link_path).unwrap();
+        let original_permissions = fs::metadata(&config_path).unwrap().permissions();
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let result = ConfigBuilder::new(link_path.clone())
+            .out_dir(dir.path().join("out"))
+            .write();
+        let config_permissions = fs::metadata(&config_path).unwrap().permissions();
+        fs::set_permissions(&config_path, original_permissions).unwrap();
+
+        result.unwrap();
+        assert_eq!(config_permissions.mode() & 0o777, 0o444);
+        assert_eq!(fs::read_to_string(&config_path).unwrap(), config);
+        assert_eq!(fs::read_link(&link_path).unwrap(), config_path);
     }
 
     #[cfg(unix)]
