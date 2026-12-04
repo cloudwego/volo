@@ -67,6 +67,7 @@ where
     MkT::Conn: AsyncRead + AsyncWrite + Unpin,
 {
     type Response = Response<U>;
+
     type Error = Status;
 
     #[cfg_attr(not(feature = "compress"), allow(unused_variables))]

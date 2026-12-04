@@ -428,10 +428,7 @@ where
     /// If the address is set, the call will be sent to the address directly.
     ///
     /// The client will skip the discovery and loadbalance Service if this is set.
-    pub fn address<A>(mut self, target: A) -> Self
-    where
-        A: Into<MkT::Address>,
-    {
+    pub fn address<A: Into<MkT::Address>>(mut self, target: A) -> Self {
         self.target = Some(target.into());
         self
     }
@@ -604,6 +601,23 @@ where
 
 impl<IL, OL, C, LB, T, U, MkT> ClientBuilder<IL, OL, C, LB, T, U, MkT>
 where
+    C: MkClient<
+        Client<
+            BoxCloneService<ClientContext<MkT::Address>, Request<T>, Response<U>, Status>,
+            MkT::Address,
+        >,
+    >,
+    LB: MkLbLayer<MkT::Address>,
+    LB::Layer: Layer<IL::Service>,
+    <LB::Layer as Layer<IL::Service>>::Service: Service<ClientContext<MkT::Address>, Request<T>, Response = Response<U>>
+        + 'static
+        + Send
+        + Clone
+        + Sync,
+    <<LB::Layer as Layer<IL::Service>>::Service as Service<
+        ClientContext<MkT::Address>,
+        Request<T>,
+    >>::Error: Into<Status>,
     IL: Layer<MetaService<ClientTransport<U, MkT>>>,
     IL::Service: Service<ClientContext<MkT::Address>, Request<T>, Response = Response<U>>
         + 'static
@@ -628,23 +642,6 @@ where
         + Clone
         + Sync,
     <OL::Service as Service<ClientContext<MkT::Address>, Request<T>>>::Error: Send + Into<Status>,
-    C: MkClient<
-        Client<
-            BoxCloneService<ClientContext<MkT::Address>, Request<T>, Response<U>, Status>,
-            MkT::Address,
-        >,
-    >,
-    LB: MkLbLayer<MkT::Address>,
-    LB::Layer: Layer<IL::Service>,
-    <LB::Layer as Layer<IL::Service>>::Service: Service<ClientContext<MkT::Address>, Request<T>, Response = Response<U>>
-        + 'static
-        + Send
-        + Clone
-        + Sync,
-    <<LB::Layer as Layer<IL::Service>>::Service as Service<
-        ClientContext<MkT::Address>,
-        Request<T>,
-    >>::Error: Into<Status>,
     T: 'static + Send,
     MkT: MakeTransport,
     MkT::Conn: AsyncRead + AsyncWrite + Unpin,
@@ -733,7 +730,7 @@ where
 
 macro_rules! impl_client {
     (($self: ident, &mut $cx:ident, $req: ident) => async move $e: tt ) => {
-        impl<S, A, Req>
+        impl<S, Req, A>
             volo::service::Service<crate::context::ClientContext<A>, Req> for Client<S, A>
         where
             S: volo::service::Service<
@@ -742,7 +739,9 @@ macro_rules! impl_client {
                     Error = crate::Status,
                 > + Sync
                 + Send
-                + 'static, A: volo::net::Addr, Req: Send + 'static,
+                + 'static,
+            Req: Send + 'static,
+            A: volo::net::Addr,
         {
             type Response = S::Response;
             type Error = S::Error;
@@ -756,7 +755,7 @@ macro_rules! impl_client {
             }
         }
 
-        impl<S, A, Req>
+        impl<S, Req, A>
             volo::client::OneShotService<crate::context::ClientContext<A>, Req> for Client<S, A>
         where
             S: volo::client::OneShotService<
@@ -765,7 +764,9 @@ macro_rules! impl_client {
                     Error = crate::Status,
                 > + Sync
                 + Send
-                + 'static, A: volo::net::Addr, Req: Send + 'static,
+                + 'static,
+            Req: Send + 'static,
+            A: volo::net::Addr,
         {
             type Response = S::Response;
             type Error = S::Error;

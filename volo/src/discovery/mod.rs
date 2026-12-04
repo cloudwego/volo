@@ -34,10 +34,10 @@ pub trait Discover: Send + Sync + 'static {
     /// `Address` is the address type of the instances it returns; it has to match the address
     /// type of the transport the client dials with.
     type Address: Addr;
-    /// `Error` is the discovery error.
-    type Error: Into<LoadBalanceError>;
     /// `Key` identifies a group of instances, such as the cluster name.
     type Key: Hash + PartialEq + Eq + Send + Sync + Clone + 'static;
+    /// `Error` is the discovery error.
+    type Error: Into<LoadBalanceError>;
 
     /// `discover` allows to request an endpoint and return a discover future.
     #[allow(clippy::type_complexity)]
@@ -170,8 +170,8 @@ where
     A: Addr,
 {
     type Address = A;
-    type Error = Infallible;
     type Key = ();
+    type Error = Infallible;
 
     async fn discover<'s>(
         &'s self,
@@ -225,8 +225,8 @@ where
     A: Addr,
 {
     type Address = A;
-    type Error = Infallible;
     type Key = ();
+    type Error = Infallible;
 
     async fn discover<'s>(
         &'s self,
@@ -272,8 +272,8 @@ where
     A: Addr,
 {
     type Address = A;
-    type Error = Infallible;
     type Key = ();
+    type Error = Infallible;
 
     async fn discover<'s>(
         &'s self,

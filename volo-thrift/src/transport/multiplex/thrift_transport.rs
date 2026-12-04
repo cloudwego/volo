@@ -69,13 +69,13 @@ impl<E, Resp> ThriftTransport<E, Resp>
 where
     E: Encoder,
 {
-    pub fn new<A, MkC, R, W>(read_half: R, write_half: W, make_codec: MkC, target: A) -> Self
+    pub fn new<R, W, MkC, A>(read_half: R, write_half: W, make_codec: MkC, target: A) -> Self
     where
-        A: Addr,
-        MkC: MakeCodec<R, W, Encoder = E>,
+        Resp: EntryMessage + Send + 'static,
         R: AsyncRead + Send + Sync + Unpin + 'static,
         W: AsyncWrite + Send + Sync + Unpin + 'static,
-        Resp: EntryMessage + Send + 'static,
+        MkC: MakeCodec<R, W, Encoder = E>,
+        A: Addr,
     {
         tracing::trace!(
             "[VOLO] creating multiplex thrift transport, target: {}",
@@ -120,7 +120,7 @@ where
                             RpcInfo::with_role(Role::Client),
                             pilota::thrift::TMessageType::Call,
                         );
-                        let res = read_half.try_next::<A, Resp>(&mut cx, &target).await;
+                        let res = read_half.try_next::<Resp, A>(&mut cx, &target).await;
                         if let Err(e) = res {
                             tracing::error!(
                                 "[VOLO] multiplex connection read error: {}, target: {}",
@@ -192,15 +192,15 @@ where
     E: Encoder,
     Resp: EntryMessage,
 {
-    pub async fn send<A, Req>(
+    pub async fn send<Req, A>(
         &self,
         cx: &mut ClientContext<A>,
         msg: ThriftMessage<Req>,
         oneway: bool,
     ) -> Result<Option<ThriftMessage<Resp>>, ClientError>
     where
-        A: Addr,
         Req: EntryMessage,
+        A: Addr,
     {
         // check error and closed
         if self.read_error.load(std::sync::atomic::Ordering::Relaxed) {
@@ -300,14 +300,14 @@ impl<D> ReadHalf<D>
 where
     D: Decoder,
 {
-    pub async fn try_next<A, T>(
+    pub async fn try_next<T, A>(
         &mut self,
         cx: &mut ClientContext,
         target: &A,
     ) -> Result<Option<ThriftMessage<T>>, ClientError>
     where
-        A: Addr,
         T: EntryMessage,
+        A: Addr,
     {
         let thrift_msg = self.decoder.decode(cx).await.map_err(|e| {
             if should_log(&e) {

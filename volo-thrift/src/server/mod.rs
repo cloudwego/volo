@@ -248,17 +248,17 @@ where
         MI: volo::net::incoming::MakeIncoming,
         MI::Incoming: Incoming<Conn: Connection<Address = A>>,
         L: Layer<BoxService<ServerContext<A>, Req, S::Response, crate::ServerError>>,
-        L::Service: Service<ServerContext<A>, Req, Response = S::Response, Error = crate::ServerError>
-            + Send
-            + 'static
-            + Sync,
         MkC: MakeCodec<
                 <<MI::Incoming as Incoming>::Conn as Connection>::ReadHalf,
                 <<MI::Incoming as Incoming>::Conn as Connection>::WriteHalf,
             >,
-        Req: EntryMessage + Send + 'static,
+        L::Service: Service<ServerContext<A>, Req, Response = S::Response, Error = crate::ServerError>
+            + Send
+            + 'static
+            + Sync,
         S: Service<ServerContext<A>, Req, Error = crate::ServerError> + Send + 'static + Sync,
         S::Response: EntryMessage + Send + 'static + Sync,
+        Req: EntryMessage + Send + 'static,
         SP: SpanProvider,
     {
         // init server
@@ -442,10 +442,7 @@ where
         }
     }
 
-    pub fn span_provider<P>(self, provider: P) -> Server<S, L, Req, MkC, P, A>
-    where
-        P: SpanProvider,
-    {
+    pub fn span_provider<P: SpanProvider>(self, provider: P) -> Server<S, L, Req, MkC, P, A> {
         Server {
             layer: self.layer,
             service: self.service,
@@ -461,7 +458,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_conn<A, MkC, R, Req, Resp, SP, Svc, W>(
+async fn handle_conn<R, W, Req, Svc, Resp, MkC, SP, A>(
     rh: R,
     wh: W,
     service: Svc,
@@ -473,16 +470,16 @@ async fn handle_conn<A, MkC, R, Req, Resp, SP, Svc, W>(
     peer_addr: Option<A>,
     span_provider: SP,
 ) where
-    A: Addr,
-    MkC: MakeCodec<R, W>,
     R: AsyncRead + AsyncExt + Unpin + Send + Sync + 'static,
-    Req: EntryMessage + Send + 'static,
-    Resp: EntryMessage + Send + 'static,
-    SP: SpanProvider,
+    W: AsyncWrite + Unpin + Send + Sync + 'static,
     Svc: Service<ServerContext<A>, Req, Response = Resp> + Clone + Send + 'static,
     Svc::Error: Send,
     Svc::Error: Into<crate::ServerError>,
-    W: AsyncWrite + Unpin + Send + Sync + 'static,
+    Req: EntryMessage + Send + 'static,
+    Resp: EntryMessage + Send + 'static,
+    MkC: MakeCodec<R, W>,
+    SP: SpanProvider,
+    A: Addr,
 {
     conn_cnt.fetch_add(1, Ordering::Relaxed);
     defer! {
@@ -512,7 +509,7 @@ async fn handle_conn<A, MkC, R, Req, Resp, SP, Svc, W>(
 
 #[cfg(feature = "multiplex")]
 #[allow(clippy::too_many_arguments)]
-async fn handle_conn_multiplex<A, MkC, R, Req, Resp, Svc, W>(
+async fn handle_conn_multiplex<R, W, Req, Svc, Resp, MkC, A>(
     rh: R,
     wh: W,
     service: Svc,
@@ -523,14 +520,14 @@ async fn handle_conn_multiplex<A, MkC, R, Req, Resp, Svc, W>(
     conn_cnt: Arc<std::sync::atomic::AtomicUsize>,
     peer_addr: Option<A>,
 ) where
-    A: Addr,
-    MkC: MakeCodec<R, W>,
     R: AsyncRead + AsyncExt + Unpin + Send + Sync + 'static,
-    Req: EntryMessage + Send + 'static,
-    Resp: EntryMessage + Send + 'static,
+    W: AsyncWrite + Unpin + Send + Sync + 'static,
     Svc: Service<ServerContext<A>, Req, Response = Resp> + Clone + Send + 'static + Sync,
     Svc::Error: Into<crate::ServerError> + Send,
-    W: AsyncWrite + Unpin + Send + Sync + 'static,
+    Req: EntryMessage + Send + 'static,
+    Resp: EntryMessage + Send + 'static,
+    MkC: MakeCodec<R, W>,
+    A: Addr,
 {
     // A connection whose transport cannot multiplex (shmipc) is closed before it is counted.
     let mut handle = rh.handle();

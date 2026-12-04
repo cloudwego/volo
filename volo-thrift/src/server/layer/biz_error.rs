@@ -40,6 +40,7 @@ where
     A: Addr,
 {
     type Response = S::Response;
+
     type Error = crate::ServerError;
 
     #[inline]

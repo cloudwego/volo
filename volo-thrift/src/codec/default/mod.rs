@@ -118,10 +118,8 @@ pub struct DefaultEncoder<E, W> {
     linked_bytes: LinkedBytes,
 }
 
-impl<E, W> Encoder for DefaultEncoder<E, W>
-where
-    E: ZeroCopyEncoder,
-    W: AsyncWrite + AsyncExt + Unpin + Send + Sync + 'static,
+impl<E: ZeroCopyEncoder, W: AsyncWrite + AsyncExt + Unpin + Send + Sync + 'static> Encoder
+    for DefaultEncoder<E, W>
 {
     #[inline]
     async fn encode<Req: Send + EntryMessage, Cx: ThriftContext>(
@@ -222,20 +220,14 @@ pub struct DefaultDecoder<D, R> {
     reader: BufReader<R>,
 }
 
-impl<D, R> Decoder for DefaultDecoder<D, R>
-where
-    D: ZeroCopyDecoder,
-    R: AsyncRead + AsyncExt + Unpin + Send + Sync + 'static,
+impl<D: ZeroCopyDecoder, R: AsyncRead + AsyncExt + Unpin + Send + Sync + 'static> Decoder
+    for DefaultDecoder<D, R>
 {
     #[inline]
-    async fn decode<Msg, Cx>(
+    async fn decode<Msg: Send + EntryMessage, Cx: ThriftContext>(
         &mut self,
         cx: &mut Cx,
-    ) -> Result<Option<ThriftMessage<Msg>>, ThriftException>
-    where
-        Msg: Send + EntryMessage,
-        Cx: ThriftContext,
-    {
+    ) -> Result<Option<ThriftMessage<Msg>>, ThriftException> {
         let buf = self.reader.fill_buf().await?;
 
         if buf.is_empty() {
@@ -319,8 +311,8 @@ where
     R: AsyncRead + AsyncExt + Unpin + Send + Sync + 'static,
     W: AsyncWrite + AsyncExt + Unpin + Send + Sync + 'static,
 {
-    type Decoder = DefaultDecoder<MkZC::Decoder, R>;
     type Encoder = DefaultEncoder<MkZC::Encoder, W>;
+    type Decoder = DefaultDecoder<MkZC::Decoder, R>;
 
     #[inline]
     fn make_codec(&self, reader: R, writer: W) -> (Self::Encoder, Self::Decoder) {
@@ -551,16 +543,15 @@ mod tests {
             Ok(None)
         }
 
-        async fn decode_async<Msg, Cx, R>(
-            &mut self,
-            _cx: &mut Cx,
-            reader: &mut BufReader<R>,
-        ) -> Result<Option<ThriftMessage<Msg>>, ThriftException>
-        where
+        async fn decode_async<
             Msg: Send + EntryMessage,
             Cx: ThriftContext,
             R: AsyncRead + Unpin + Send + Sync,
-        {
+        >(
+            &mut self,
+            _cx: &mut Cx,
+            reader: &mut BufReader<R>,
+        ) -> Result<Option<ThriftMessage<Msg>>, ThriftException> {
             let buf = reader.fill_buf_at_least(HINTED_CAPACITY + 1).await?;
             assert_eq!(buf.len(), HINTED_CAPACITY + 1);
             assert!(buf.iter().all(|byte| *byte == 0x5a));

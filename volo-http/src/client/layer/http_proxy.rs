@@ -142,7 +142,7 @@ pub struct HttpProxyService<S> {
 }
 
 impl<S> HttpProxyService<S> {
-    fn update_req<A, B>(&self, cx: &mut ClientContext<A>, req: &mut Request<B>) -> Option<Target<A>>
+    fn update_req<B, A>(&self, cx: &mut ClientContext<A>, req: &mut Request<B>) -> Option<Target<A>>
     where
         A: Addr,
     {

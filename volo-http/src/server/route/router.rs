@@ -573,12 +573,12 @@ where
     E: 'static,
     A: Addr,
 {
-    fn layer<B2, E2, L>(self, l: L) -> Endpoint<B2, E2, A>
+    fn layer<L, B2, E2>(self, l: L) -> Endpoint<B2, E2, A>
     where
-        B2: 'static,
         L: Layer<Route<B, E, A>> + Clone + Send + Sync + 'static,
         L::Service: Service<ServerContext<A>, Request<B2>, Error = E2> + Send + Sync,
         <L::Service as Service<ServerContext<A>, Request<B2>>>::Response: IntoResponse,
+        B2: 'static,
     {
         match self {
             Self::MethodRouter(mr) => Endpoint::MethodRouter(mr.layer(l)),

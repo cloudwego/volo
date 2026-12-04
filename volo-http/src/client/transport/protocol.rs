@@ -505,10 +505,11 @@ impl<B> H1Lease<B> {
 
 #[cfg(feature = "http1")]
 #[pin_project::pin_project]
-struct ManagedH1Connection<I, B, A: Addr>
+struct ManagedH1Connection<I, B, A>
 where
-    B: http_body::Body + Send + 'static,
     I: hyper::rt::Read + hyper::rt::Write,
+    B: http_body::Body + Send + 'static,
+    A: Addr,
 {
     #[pin]
     connection: conn::http1::Connection<I, B>,
@@ -701,7 +702,7 @@ fn gen_authority<B>(req: &Request<B>) -> Authority {
 //
 // 2. For http2 request, hyper will ignore `Host` in `HeaderMap` and take authority as its `Host` in
 //    HEADERS frame. So we must take our `Host` and set it as authority of `Uri`.
-fn rewrite_uri<A, B>(cx: &ClientContext<A>, req: &mut Request<B>)
+fn rewrite_uri<B, A>(cx: &ClientContext<A>, req: &mut Request<B>)
 where
     A: Addr,
 {

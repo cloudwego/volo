@@ -152,11 +152,11 @@ pub struct FollowRedirectService<S, P = AlwaysRedirect> {
 
 impl<S, P, B, RespBody, A> Service<ClientContext<A>, Request<B>> for FollowRedirectService<S, P>
 where
+    P: RedirectPredicate<A>,
+    B: Into<Body> + Send,
     S: Service<ClientContext<A>, Request<Body>, Response = Response<RespBody>, Error = ClientError>
         + Send
         + Sync,
-    P: RedirectPredicate<A>,
-    B: Into<Body> + Send,
     A: Addr,
 {
     type Response = Response<RespBody>;

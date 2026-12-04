@@ -88,6 +88,7 @@ where
     T: Send + 'static,
 {
     type Response = S::Response;
+
     type Error = S::Error;
 
     async fn call(&self, cx: &mut Cx, req: Request<T>) -> Result<Self::Response, Self::Error> {
