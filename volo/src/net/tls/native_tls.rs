@@ -1,7 +1,7 @@
 use std::{io, sync::Arc};
 
 use native_tls::{Certificate, Identity};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_native_tls::{TlsAcceptor, TlsConnector};
 
 use super::{Acceptor, Connector, TlsConnectorBuilder};
@@ -41,13 +41,12 @@ impl Connector for NativeTlsConnector {
         Ok(Self(Arc::new(TlsConnector::from(connector))))
     }
 
-    async fn connect(
-        &self,
-        server_name: &str,
-        tcp_stream: TcpStream,
-    ) -> io::Result<super::TlsStream> {
+    async fn connect<IO>(&self, server_name: &str, io: IO) -> io::Result<super::TlsStream<IO>>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send,
+    {
         tracing::trace!("NativeTlsConnector::connect({server_name})");
-        match self.0.connect(server_name, tcp_stream).await {
+        match self.0.connect(server_name, io).await {
             Ok(stream) => Ok(Into::into(stream)),
             Err(e) => Err(io::Error::new(io::ErrorKind::ConnectionRefused, e)),
         }
@@ -66,9 +65,12 @@ impl Acceptor for NativeTlsAcceptor {
         )))
     }
 
-    async fn accept(&self, tcp_stream: TcpStream) -> io::Result<super::TlsStream> {
+    async fn accept<IO>(&self, io: IO) -> io::Result<super::TlsStream<IO>>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send,
+    {
         tracing::trace!("NativeTlsAcceptor::accept");
-        match self.0.accept(tcp_stream).await {
+        match self.0.accept(io).await {
             Ok(stream) => Ok(Into::into(stream)),
             Err(e) => Err(io::Error::new(io::ErrorKind::ConnectionRefused, e)),
         }

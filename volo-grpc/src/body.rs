@@ -12,7 +12,7 @@ use pin_project::pin_project;
 
 use crate::{BoxStream, Code, Status};
 
-/// A type erased HTTP body used for tonic services.
+/// A type erased HTTP body used for gRPC services.
 pub type BoxBody = http_body_util::combinators::UnsyncBoxBody<Bytes, Status>;
 
 /// Convert a [`http_body::Body`] into a [`BoxBody`].

@@ -26,7 +26,6 @@ maintenance = { status = "actively-developed" }
 [dependencies]
 motore.workspace = true
 
-arc-swap.workspace = true
 async-broadcast.workspace = true
 dashmap.workspace = true
 faststr.workspace = true
@@ -41,14 +40,11 @@ nix = { workspace = true, features = [
     "signal",
     "feature",
 ] }
-once_cell.workspace = true
 pin-project.workspace = true
 rand.workspace = true
 socket2 = { workspace = true, features = ["all"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "time", "sync", "io-util"] }
-tokio-stream = { workspace = true, features = ["net"] }
-tower.workspace = true
 tracing.workspace = true
 
 # Optional dependencies
@@ -59,7 +55,6 @@ webpki-roots = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }
 native-tls = { workspace = true, optional = true }
 tokio-native-tls = { workspace = true, optional = true }
-shmipc = { workspace = true, optional = true }
 
 [features]
 default = []
@@ -78,8 +73,8 @@ __rustls = [
     "dep:webpki-roots",
     "dep:tokio-rustls",
 ]
-rustls-aws-lc-rs = ["__rustls", "rustls/aws_lc_rs"]
-rustls-ring = ["__rustls", "rustls/ring"]
+rustls-aws-lc-rs = ["__rustls", "rustls?/aws_lc_rs"]
+rustls-ring = ["__rustls", "rustls?/ring"]
 
 native-tls = [
     "__tls",
@@ -88,5 +83,3 @@ native-tls = [
     "native-tls/alpn",
 ]
 native-tls-vendored = ["native-tls", "tokio-native-tls/vendored"]
-
-shmipc = ["dep:shmipc"]

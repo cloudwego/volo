@@ -6,6 +6,7 @@
 
 use motore::{Service, layer::Layer};
 use tokio::sync::RwLock;
+use volo::net::Addr;
 
 use crate::{
     context::ClientContext,
@@ -32,21 +33,26 @@ impl<S> CookieService<S> {
     }
 }
 
-impl<S, ReqBody, RespBody> Service<ClientContext, Request<ReqBody>> for CookieService<S>
+impl<S, ReqBody, RespBody, A> Service<ClientContext<A>, Request<ReqBody>> for CookieService<S>
 where
-    S: Service<ClientContext, Request<ReqBody>, Response = Response<RespBody>, Error = ClientError>
-        + Send
+    S: Service<
+            ClientContext<A>,
+            Request<ReqBody>,
+            Response = Response<RespBody>,
+            Error = ClientError,
+        > + Send
         + Sync
         + 'static,
     ReqBody: Send,
     RespBody: Send,
+    A: Addr,
 {
     type Response = S::Response;
     type Error = S::Error;
 
     async fn call(
         &self,
-        cx: &mut ClientContext,
+        cx: &mut ClientContext<A>,
         mut req: Request<ReqBody>,
     ) -> Result<Self::Response, Self::Error> {
         let url = req.url();

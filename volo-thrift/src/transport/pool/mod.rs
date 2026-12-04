@@ -355,8 +355,13 @@ impl<K: Key, T: Poolable + Send + 'static> Pool<K, T> {
             Either::Left((Ok(v), fut)) => {
                 // check the make transport future has started
                 if fut.started() {
-                    // complete the make transport and put into pool
-                    tokio::spawn(fut);
+                    // Complete the make transport and return it to the pool. A transport with
+                    // its own pool is acquired directly and cannot reach this branch.
+                    tokio::spawn(async move {
+                        if let Ok(pooled) = fut.await {
+                            pooled.reuse().await;
+                        }
+                    });
                 }
                 // get connection from pool
                 Ok(self.reuse(&key, v))
@@ -736,5 +741,107 @@ impl<K: Key, T: Poolable> Future for IdleTask<K, T> {
             }
             return Poll::Ready(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    use motore::service::UnaryService;
+    use tokio::sync::Semaphore;
+
+    use super::{Pool, Poolable, Ver};
+
+    /// A poolable transport tagged with the number of the dial that produced it (0: put there by
+    /// the test).
+    struct Transport(usize);
+
+    impl Poolable for Transport {
+        async fn reusable(&self) -> bool {
+            true
+        }
+    }
+
+    /// A maker whose dials block until the test hands out a permit, so the test decides when a
+    /// dial that races a pool waiter completes.
+    #[derive(Clone)]
+    struct GatedMaker {
+        gate: Arc<Semaphore>,
+        dials: Arc<AtomicUsize>,
+    }
+
+    impl UnaryService<u8> for GatedMaker {
+        type Response = Transport;
+        type Error = crate::ClientError;
+
+        async fn call(&self, _key: u8) -> Result<Transport, crate::ClientError> {
+            let dial = self.dials.fetch_add(1, Ordering::SeqCst) + 1;
+            self.gate.acquire().await.unwrap().forget();
+            Ok(Transport(dial))
+        }
+    }
+
+    async fn wait_until(mut condition: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !condition() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("condition not met in time");
+    }
+
+    /// A dial that loses the race against a connection returned to the pool is completed in the
+    /// background; its connection must end up in the pool rather than be dropped.
+    #[tokio::test]
+    async fn dial_that_loses_the_race_is_returned_to_the_pool() {
+        let pool: Pool<u8, Transport> = Pool::new(None);
+        let maker = GatedMaker {
+            gate: Arc::new(Semaphore::new(0)),
+            dials: Arc::new(AtomicUsize::new(0)),
+        };
+
+        // No idle connection: the request registers as a waiter and starts a dial, which blocks.
+        let racing = tokio::spawn({
+            let pool = pool.clone();
+            let maker = maker.clone();
+            async move { pool.get(1, Ver::PingPong, maker).await }
+        });
+        wait_until(|| maker.dials.load(Ordering::SeqCst) == 1).await;
+
+        // A connection is returned to the pool first, so the waiter wins the race.
+        pool.inner.lock().unwrap().put(1, Transport(0));
+        let won = racing.await.unwrap().unwrap();
+        assert_eq!(won.as_ref().0, 0);
+
+        // The losing dial completes in the background and its connection becomes idle.
+        maker.gate.add_permits(1);
+        wait_until(|| {
+            pool.inner
+                .lock()
+                .unwrap()
+                .idle
+                .get(&1)
+                .is_some_and(|idle| idle.len() == 1)
+        })
+        .await;
+
+        // The next request is served by that connection without another dial.
+        let next = tokio::time::timeout(
+            Duration::from_secs(5),
+            pool.get(1, Ver::PingPong, maker.clone()),
+        )
+        .await
+        .expect("a pooled connection must be handed out without dialing")
+        .unwrap();
+        assert_eq!(next.as_ref().0, 1);
+        assert_eq!(maker.dials.load(Ordering::SeqCst), 1);
     }
 }

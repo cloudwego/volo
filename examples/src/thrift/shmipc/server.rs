@@ -21,11 +21,15 @@ async fn main() {
         .finish();
     tracing::subscriber::set_global_default(subscriber).expect("setting default subscriber failed");
 
-    let addr = std::os::unix::net::SocketAddr::from_pathname("/tmp/hello_test.sock").unwrap();
-    let addr = volo::net::Address::from(volo::net::ShmipcAddr(addr));
+    let shmipc_addr = volo_shmipc::Address::from(
+        std::os::unix::net::SocketAddr::from_pathname("/tmp/hello_test.sock").unwrap(),
+    );
+    // Clients that cannot use shared memory connect to the Unix socket listener instead.
+    let fallback_addr =
+        volo_unixsocket::UnixAddr::from_pathname("/tmp/hello_fallback.sock").unwrap();
 
     volo_gen::thrift_gen::hello::HelloServiceServer::new(S)
-        .run(addr)
+        .run(volo::net::EitherIncoming::new(shmipc_addr, fallback_addr))
         .await
         .unwrap();
 }

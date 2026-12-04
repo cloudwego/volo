@@ -31,13 +31,17 @@
 //! }
 //! ```
 
+use std::net::SocketAddr;
+
 use metainfo::{FastStrMap, TypeMap};
-use volo::net::Address;
+use volo::net::Addr;
 
 use crate::context::Config;
 
-#[derive(Debug, Default)]
-pub struct CallOpt {
+/// Per-call options. `A` is the client's address type, see [`Addr`]; it defaults to
+/// [`SocketAddr`], the address of the built-in socket transport.
+#[derive(Debug)]
+pub struct CallOpt<A: Addr = SocketAddr> {
     /// Sets the callee faststr_tags for the call.
     pub callee_faststr_tags: FastStrMap,
     /// Sets the callee tags for the call.
@@ -45,7 +49,7 @@ pub struct CallOpt {
     /// Sets the address for the call.
     ///
     /// The client will skip the discovery and loadbalance Service if this is set.
-    pub address: Option<Address>,
+    pub address: Option<A>,
     pub config: Config,
     /// Sets the caller faststr_tags for the call.
     pub caller_faststr_tags: FastStrMap,
@@ -53,17 +57,39 @@ pub struct CallOpt {
     pub caller_tags: TypeMap,
 }
 
-impl CallOpt {
+impl<A> Default for CallOpt<A>
+where
+    A: Addr,
+{
+    fn default() -> Self {
+        Self {
+            callee_faststr_tags: Default::default(),
+            callee_tags: Default::default(),
+            address: None,
+            config: Default::default(),
+            caller_faststr_tags: Default::default(),
+            caller_tags: Default::default(),
+        }
+    }
+}
+
+impl<A> CallOpt<A>
+where
+    A: Addr,
+{
     /// Creates a new [`CallOpt`].
     pub fn new() -> Self {
         Default::default()
     }
 }
 
-impl volo::client::Apply<crate::context::ClientContext> for CallOpt {
+impl<A> volo::client::Apply<crate::context::ClientContext<A>> for CallOpt<A>
+where
+    A: Addr,
+{
     type Error = crate::Status;
 
-    fn apply(self, cx: &mut crate::context::ClientContext) -> Result<(), Self::Error> {
+    fn apply(self, cx: &mut crate::context::ClientContext<A>) -> Result<(), Self::Error> {
         let caller = cx.rpc_info.caller_mut();
         if !self.caller_faststr_tags.is_empty() {
             caller.faststr_tags.extend(self.caller_faststr_tags);

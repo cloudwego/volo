@@ -36,7 +36,6 @@ impl volo_gen::proto_gen::echo::Echo for E {
 #[volo::main]
 async fn main() {
     let addr: SocketAddr = "[::]:8080".parse().unwrap();
-    let addr = volo::net::Address::from(addr);
 
     Server::new()
         .add_service(

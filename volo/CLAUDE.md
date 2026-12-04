@@ -10,7 +10,8 @@
 volo/src/
 ├── lib.rs              # Library entry, exports public API
 ├── client.rs           # Client service trait definitions (ClientService, OneShotService, MkClient)
-├── context.rs          # RPC context and metadata (RpcCx, RpcInfo, Endpoint, Role)
+├── context.rs          # RPC context and metadata (RpcCx, RpcInfo, Endpoint, Role), generic over
+│                       #   the address type `A: Addr` (default `std::net::SocketAddr`)
 ├── hack.rs             # Unsafe optimization tools (conditional compilation)
 ├── macros.rs           # Utility macro definitions
 │
@@ -26,14 +27,17 @@ volo/src/
 │   └── consistent_hash.rs  # ConsistentHashBalance (requires RequestHash)
 │
 ├── net/                # Network transport layer
-│   ├── mod.rs          # Address enum (Ip, Unix, Shmipc)
-│   ├── conn.rs         # ConnStream, Conn, OwnedReadHalf/OwnedWriteHalf
-│   ├── dial.rs         # Client connection establishment (MakeTransport)
-│   ├── incoming.rs     # Server connection acceptance (MakeIncoming, Incoming)
-│   ├── ext.rs          # AsyncExt trait (check IO ready state)
+│   ├── mod.rs          # Addr (any address type: Clone + Eq + Hash + Debug + Display + ...),
+│   │                   #   favor_dual_stack
+│   ├── conn.rs         # Connection trait; Conn (the built-in TCP connection, tokio halves)
+│   ├── dial.rs         # Client connection establishment (MakeTransport, TransportCapabilities,
+│   │                   #   DefaultMakeTransport over TCP, EitherMakeTransport)
+│   ├── either.rs       # Either<L, R>: connection, half or handle of one of two transports
+│   ├── ext.rs          # AsyncExt (IO readiness, connection lifecycle handle), ConnHandle
+│   ├── incoming.rs     # Server connection acceptance (MakeIncoming, Incoming, EitherIncoming)
 │   ├── probe.rs        # IPv4/IPv6 network probing
-│   ├── tls/            # TLS support (TlsConnector, TlsAcceptor, ClientTlsConfig, ServerTlsConfig)
-│   └── shmipc/         # Shared memory IPC transport (optional)
+│   └── tls/            # TLS as a transport layer: TlsConnector/TlsAcceptor, TlsStream<IO>,
+│                       #   TlsConn<C>, TlsMakeTransport<MkT> (client), TlsIncoming<I> (server)
 │
 └── util/
     ├── mod.rs          # Ref<'a, B> - borrowed reference or Arc
@@ -45,19 +49,28 @@ volo/src/
 
 ### Service Discovery (`discovery`)
 
-`Discover` trait for resolving service endpoints to instances. Built-in implementations: `StaticDiscover`, `WeightedStaticDiscover`, `DummyDiscover`.
+`Discover` trait for resolving service endpoints to instances; its `Address` associated type is the address type of the instances it returns. Built-in implementations: `StaticDiscover<A>`, `WeightedStaticDiscover<A>`, `DummyDiscover<A>` (all default to `SocketAddr`).
 
 ### Load Balancing (`loadbalance`)
 
-`LoadBalance` trait for selecting instances. Strategies: `WeightedRandomBalance`, `ConsistentHashBalance`. Applied via `LoadBalanceLayer`.
+`LoadBalance<D>` trait for selecting instances, over the discover's address type. Strategies: `WeightedRandomBalance<K, A>`, `ConsistentHashBalance<K, A>`. Applied via `LoadBalanceLayer`, whose retry (`retry_count`) tries the next instance only after a connection-acquisition failure unless the balancer overrides `should_retry`. `MkLbLayer<A>` builds the layer for a client's address type; `DefaultLbConfig` is the configuration of a client given none (no discovery, weighted random) and fits any address type.
 
 ### Context (`context`)
 
-`RpcCx<I, Config>` wraps `RpcInfo` (role, method, caller/callee endpoints). `newtype_impl_context!` macro implements the `Context` trait for newtypes.
+`RpcCx<I, Config, A = SocketAddr>` wraps `RpcInfo<Config, A>` (role, method, caller/callee `Endpoint<A>`s). `Context` has `type Address: Addr`. `newtype_impl_context!(Cx<A>, Config, 0)` implements `Context` for a newtype generic over the address type. `Endpoint::set_socket_addr` applies a header-carried `SocketAddr` only when `A` is `SocketAddr` and reports whether it did, so a protocol crate can keep the header for other address types.
 
 ### Network (`net`)
 
-Unified transport abstraction. `Address` enum supports TCP (`Ip`), Unix sockets (`Unix`), and shared memory (`Shmipc`). `ConnStream` enum wraps all connection types.
+Volo provides a unified transport abstraction that allows different transport implementations to work with the protocol crates through common interfaces.
+
+- Address (Addr): A trait implemented by all transport address types. It is automatically implemented for types satisfying the required bounds: `Clone + Eq + Hash + Debug + Display + Send + Sync + Unpin + 'static`.
+- Built-in TCP transport: Uses `std::net::SocketAddr` as its address type and `Conn` as its connection type. The default transport maker is `DefaultMakeTransport`, and the listener is `DefaultIncoming`.
+- Custom transports: External transports can define their own address and connection types, implement `MakeTransport` and `Incoming`, and integrate with Volo's transport abstraction.
+- Transport composition: `EitherMakeTransport` and `EitherIncoming` allow custom transports to be composed with built-in transports. The resulting address type is `Either<L, R>`, which also implements `Addr`.
+- TLS support: `TlsMakeTransport<MkT>` and `TlsIncoming<I>` wrap existing transport makers and listeners, producing `TlsConn<C>` while preserving the underlying transport's address type.
+- Connection lifecycle: Protocol crates manage connection lifecycle through `ConnHandle` and `TransportCapabilities`, without depending on transport-specific connection implementations. Transports are responsible for releasing their resources when connections are no longer in use.
+
+`volo-shmipc` and `volo-unixsocket` provide reference implementations of custom transports.
 
 ### Hot Restart (`hotrestart`, Unix only)
 
@@ -84,6 +97,5 @@ Layer that catches panics in service calls. `Handler` trait defines custom panic
 | `rustls-ring`         | Rustls with Ring crypto backend                           |
 | `native-tls`          | System native TLS (OpenSSL/Secure Transport/SChannel)     |
 | `native-tls-vendored` | Use vendored OpenSSL                                      |
-| `shmipc`              | Enable shared memory IPC transport                        |
 
 No default features are enabled.

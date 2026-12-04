@@ -1,4 +1,4 @@
-use std::{cmp::min, collections::HashSet, hash::Hash, sync::Arc};
+use std::{cmp::min, collections::HashSet, hash::Hash, net::SocketAddr, sync::Arc};
 
 use dashmap::{DashMap, mapref::entry::Entry};
 
@@ -6,14 +6,15 @@ use super::{LoadBalance, RequestHash, error::LoadBalanceError};
 use crate::{
     context::Endpoint,
     discovery::{Change, Discover, Instance},
-    net::Address,
+    net::Addr,
 };
 
 #[derive(Debug, Clone)]
 pub struct ConsistentHashOption {
-    /// If it is set to a value greater than 1, replicas will be used when connect to the primary
-    /// node fails. This brings extra mem and cpu cost.
-    /// If it is set to 1, error will be returned immediately when connect fails.
+    /// How many instances are offered for one request: the primary node and, when greater than 1,
+    /// the replicas that `LoadBalanceLayer` may retry on (up to its `retry_count`) after acquiring
+    /// a connection to the primary fails. More replicas cost extra memory and CPU. With 1, only
+    /// the primary is offered and a connection failure is returned immediately.
     replicas: usize,
 
     /// The number of virtual nodes corresponding to each real node
@@ -54,10 +55,13 @@ impl Default for ConsistentHashOption {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 /// RealNode is a wrapper of Instance
-struct RealNode(Instance);
+struct RealNode<A: Addr>(Instance<A>);
 
-impl From<Instance> for RealNode {
-    fn from(instance: Instance) -> Self {
+impl<A> From<Instance<A>> for RealNode<A>
+where
+    A: Addr,
+{
+    fn from(instance: Instance<A>) -> Self {
         RealNode(instance)
     }
 }
@@ -65,32 +69,38 @@ impl From<Instance> for RealNode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 /// VirtualNode contains a RealNode and a hash value(which is get by hashing the RealNode's address
 /// and serial number), and the virtualnode will be sorted by the hash value.
-struct VirtualNode {
-    real_node: Arc<RealNode>,
+struct VirtualNode<A: Addr> {
+    real_node: Arc<RealNode<A>>,
     hash: u64,
 }
 
-impl PartialOrd for VirtualNode {
+impl<A> PartialOrd for VirtualNode<A>
+where
+    A: Addr,
+{
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl Ord for VirtualNode {
+impl<A> Ord for VirtualNode<A>
+where
+    A: Addr,
+{
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.hash.cmp(&other.hash)
     }
 }
 
 #[derive(Debug, Clone)]
-struct WeightedInstances {
-    real_nodes: Vec<Arc<RealNode>>,
-    virtual_nodes: Vec<VirtualNode>,
+struct WeightedInstances<A: Addr> {
+    real_nodes: Vec<Arc<RealNode<A>>>,
+    virtual_nodes: Vec<VirtualNode<A>>,
 }
 
 #[derive(Debug)]
-pub struct InstancePicker {
-    shared_instances: Arc<WeightedInstances>,
+pub struct InstancePicker<A: Addr = SocketAddr> {
+    shared_instances: Arc<WeightedInstances<A>>,
 
     /// used for searching the virtual node
     request_hash: RequestHash,
@@ -99,14 +109,17 @@ pub struct InstancePicker {
     last_pick: Option<usize>,
 
     /// The set of realnodes that have been selected
-    used: HashSet<Address>,
+    used: HashSet<A>,
 
     /// The number of replicas to pick, min(option.replicas, real_nodes.len())
     replicas: usize,
 }
 
-impl Iterator for InstancePicker {
-    type Item = Address;
+impl<A> Iterator for InstancePicker<A>
+where
+    A: Addr,
+{
+    type Item = A;
 
     fn next(&mut self) -> Option<Self::Item> {
         let virtual_nodes = &self.shared_instances.virtual_nodes;
@@ -160,22 +173,24 @@ impl Iterator for InstancePicker {
     }
 }
 
+/// Consistent hashing over a [`Discover`] with key `K` and address type `A`.
 #[derive(Debug, Clone)]
-pub struct ConsistentHashBalance<K>
+pub struct ConsistentHashBalance<K, A: Addr = SocketAddr>
 where
     K: Hash + PartialEq + Eq + Send + Sync + 'static,
 {
     option: ConsistentHashOption,
-    router: DashMap<K, Arc<WeightedInstances>>,
+    router: DashMap<K, Arc<WeightedInstances<A>>>,
 }
 
-impl<K> ConsistentHashBalance<K>
+impl<K, A> ConsistentHashBalance<K, A>
 where
     K: Hash + PartialEq + Eq + Send + Sync + 'static,
+    A: Addr,
 {
     pub fn with_discover<D>(&mut self, _: &D) -> &mut Self
     where
-        D: Discover<Key = K>,
+        D: Discover<Key = K, Address = A>,
     {
         self
     }
@@ -187,7 +202,7 @@ where
         }
     }
 
-    fn build_weighted_instances(&self, instances: Vec<Arc<Instance>>) -> WeightedInstances {
+    fn build_weighted_instances(&self, instances: Vec<Arc<Instance<A>>>) -> WeightedInstances<A> {
         let mut real_nodes = Vec::with_capacity(instances.len());
         // total number of virtual nodes
         let virtual_factor = self.option.virtual_factor;
@@ -244,14 +259,14 @@ where
     }
 }
 
-impl<D> LoadBalance<D> for ConsistentHashBalance<D::Key>
+impl<D> LoadBalance<D> for ConsistentHashBalance<D::Key, D::Address>
 where
     D: Discover,
 {
-    type InstanceIter = InstancePicker;
+    type InstanceIter = InstancePicker<D::Address>;
     async fn get_picker<'future>(
         &'future self,
-        endpoint: &'future Endpoint,
+        endpoint: &'future Endpoint<D::Address>,
         discover: &'future D,
     ) -> Result<Self::InstanceIter, LoadBalanceError> {
         let request_hash = metainfo::METAINFO
@@ -285,7 +300,7 @@ where
         })
     }
 
-    fn rebalance(&self, changes: Change<<D as Discover>::Key>) {
+    fn rebalance(&self, changes: Change<D::Key, D::Address>) {
         if let Entry::Occupied(entry) = self.router.entry(changes.key.clone()) {
             entry.replace_entry(Arc::new(self.build_weighted_instances(changes.all)));
         }
@@ -297,6 +312,7 @@ mod tests {
     use std::{
         cell::RefCell,
         collections::{BTreeSet, HashMap},
+        net::SocketAddr,
         sync::Arc,
     };
 
@@ -309,7 +325,6 @@ mod tests {
         context::Endpoint,
         discovery::{Instance, StaticDiscover},
         loadbalance::RequestHash,
-        net::Address,
     };
 
     fn empty_endpoint() -> Endpoint {
@@ -382,17 +397,17 @@ mod tests {
         let empty = empty_endpoint();
         let instances = vec![
             Arc::new(Instance {
-                address: Address::Ip("127.0.0.1:8000".parse().unwrap()),
+                address: "127.0.0.1:8000".parse().unwrap(),
                 weight: 3,
                 tags: Default::default(),
             }),
             Arc::new(Instance {
-                address: Address::Ip("127.0.0.2:9000".parse().unwrap()),
+                address: "127.0.0.2:9000".parse().unwrap(),
                 weight: 3,
                 tags: Default::default(),
             }),
             Arc::new(Instance {
-                address: Address::Ip("127.0.0.3:8800".parse().unwrap()),
+                address: "127.0.0.3:8800".parse().unwrap(),
                 weight: 3,
                 tags: Default::default(),
             }),
@@ -427,7 +442,7 @@ mod tests {
     async fn simulate_random_picks(
         instances: Vec<Arc<Instance>>,
         times: usize,
-    ) -> HashMap<Address, usize> {
+    ) -> HashMap<SocketAddr, usize> {
         let mut map = HashMap::new();
         let empty = empty_endpoint();
         let opt = ConsistentHashOption {
@@ -452,7 +467,7 @@ mod tests {
 
     fn new_instance(address: String, weight: u32) -> Arc<Instance> {
         Arc::new(Instance {
-            address: Address::Ip(address.parse().unwrap()),
+            address: address.parse().unwrap(),
             weight,
             tags: Default::default(),
         })

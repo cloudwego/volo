@@ -173,6 +173,8 @@ pilota-thrift-reflect.workspace = true
 volo = { path = "../volo" }
 volo-grpc = { path = "../volo-grpc", features = ["grpc-web"] }
 volo-thrift = { path = "../volo-thrift" }
+volo-shmipc = { path = "../volo-shmipc", optional = true }
+volo-unixsocket = { path = "../volo-unixsocket", optional = true }
 volo-http = { path = "../volo-http", features = [
     "client",
     "server",
@@ -189,7 +191,7 @@ volo-gen = { path = "./volo-gen" }
 [features]
 default = ["multiplex"]
 tls = ["rustls"]
-shmipc = ["volo/shmipc", "volo-thrift/shmipc"]
+shmipc = ["dep:volo-shmipc", "dep:volo-unixsocket"]
 multiplex = ["volo-thrift/multiplex"]
 
 __tls = []

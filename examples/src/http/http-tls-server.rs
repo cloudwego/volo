@@ -40,7 +40,6 @@ async fn main() {
         }));
 
     let addr: SocketAddr = "[::]:8080".parse().unwrap();
-    let addr = volo::net::Address::from(addr);
 
     println!("Listening on {addr}");
 

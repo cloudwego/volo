@@ -94,15 +94,15 @@ async fn client_builder_with_address_and_https() {
     let httpbin_get = httpbin.url("/get");
     let ip = match httpbin.host.parse() {
         Ok(ip) => ip,
-        Err(_) => DnsResolver::default()
+        Err(_) => DnsResolver::<std::net::SocketAddr>::default()
             .resolve(httpbin.host.as_str())
             .await
             .unwrap(),
     };
-    let mut target = Target::from(volo::net::Address::Ip(std::net::SocketAddr::new(
+    let mut target = Target::from(std::net::SocketAddr::new(
         ip,
         httpbin.port_or(crate::utils::consts::HTTPS_DEFAULT_PORT),
-    )));
+    ));
     target.set_scheme(http::uri::Scheme::HTTPS);
     let mut builder = builder_for_debug()
         .layer_outer_front(TargetLayer::new(target).with_service_name(httpbin.host.clone()));

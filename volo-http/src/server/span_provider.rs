@@ -3,6 +3,7 @@
 //! [`Server`]: crate::server::Server
 
 use tracing::Span;
+use volo::net::Addr;
 
 use crate::context::ServerContext;
 
@@ -19,13 +20,19 @@ pub trait SpanProvider {
     /// Handler that will be called when starting to serve a request.
     ///
     /// It should return a [`Span`] and the serve function will enter it.
-    fn on_serve(&self, context: &ServerContext) -> Span {
+    fn on_serve<A>(&self, context: &ServerContext<A>) -> Span
+    where
+        A: Addr,
+    {
         let _ = context;
         Span::none()
     }
 
     /// Handler that will be called when leaving the serve function.
-    fn leave_serve(&self, context: &ServerContext) {
+    fn leave_serve<A>(&self, context: &ServerContext<A>)
+    where
+        A: Addr,
+    {
         let _ = context;
     }
 }

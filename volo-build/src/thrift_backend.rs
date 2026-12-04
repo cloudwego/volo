@@ -539,12 +539,7 @@ impl pilota_build::CodegenBackend for VoloThriftBackend {
                         {none},
                         _ => unreachable!()
                     }};
-                    ::volo_thrift::context::CLIENT_CONTEXT_CACHE.with(|cache| {{
-                        let mut cache = cache.borrow_mut();
-                        if cache.len() < cache.capacity() {{
-                            cache.push(cx);
-                        }}
-                    }});
+                    ::volo_thrift::context::CLIENT_CONTEXT_CACHE.with(|cache| cache.borrow_mut().push(cx));
                     resp
                 }}"#
             ));
@@ -563,12 +558,7 @@ impl pilota_build::CodegenBackend for VoloThriftBackend {
                         {none},
                         _ => unreachable!()
                     }};
-                    ::volo_thrift::context::CLIENT_CONTEXT_CACHE.with(|cache| {{
-                        let mut cache = cache.borrow_mut();
-                        if cache.len() < cache.capacity() {{
-                            cache.push(cx);
-                        }}
-                    }});
+                    ::volo_thrift::context::CLIENT_CONTEXT_CACHE.with(|cache| cache.borrow_mut().push(cx));
                     resp
                 }}"#
             ));
@@ -668,18 +658,18 @@ impl pilota_build::CodegenBackend for VoloThriftBackend {
                 /// [`Server`]: volo_thrift::server::Server
                 /// [`from_handler`]: Self::from_handler
                 /// [`Router`]: volo_thrift::server::Router
-                pub fn new(inner: S) -> ::volo_thrift::server::Server<Self, ::volo::layer::Identity, {req_recv_name}, ::volo_thrift::codec::default::DefaultMakeCodec<::volo_thrift::codec::default::ttheader::MakeTTHeaderCodec<::volo_thrift::codec::default::framed::MakeFramedCodec<::volo_thrift::codec::default::thrift::MakeThriftCodec>>>, ::volo_thrift::tracing::DefaultProvider> {{
+                pub fn new<A>(inner: S) -> ::volo_thrift::server::Server<Self, ::volo::layer::Identity, {req_recv_name}, ::volo_thrift::codec::default::DefaultMakeCodec<::volo_thrift::codec::default::ttheader::MakeTTHeaderCodec<::volo_thrift::codec::default::framed::MakeFramedCodec<::volo_thrift::codec::default::thrift::MakeThriftCodec>>>, ::volo_thrift::tracing::DefaultProvider, A> where A: ::volo::net::Addr {{
                     ::volo_thrift::server::Server::new(Self {{
                         inner,
                     }})
                 }}
             }}
 
-            impl<T> ::volo::service::Service<::volo_thrift::context::ServerContext, {req_recv_name}> for {server_name}<T> where T: {service_name} + Send + Sync + 'static {{
+            impl<T, A> ::volo::service::Service<::volo_thrift::context::ServerContext<A>, {req_recv_name}> for {server_name}<T> where T: {service_name} + Send + Sync + 'static, A: ::volo::net::Addr {{
                 type Response = {res_send_name};
                 type Error = ::volo_thrift::ServerError;
 
-                async fn call<'s, 'cx>(&'s self, _cx: &'cx mut ::volo_thrift::context::ServerContext, req: {req_recv_name}) -> ::std::result::Result<Self::Response, Self::Error> {{
+                async fn call<'s, 'cx>(&'s self, _cx: &'cx mut ::volo_thrift::context::ServerContext<A>, req: {req_recv_name}) -> ::std::result::Result<Self::Response, Self::Error> {{
                     match req {{
                         {handler}
                     }}
@@ -690,11 +680,11 @@ impl pilota_build::CodegenBackend for VoloThriftBackend {
                 const NAME: &'static str = "{idl_service_name}";
             }}
 
-            impl<T> ::volo::service::Service<::volo_thrift::context::ServerContext, ::volo_thrift::Bytes> for {server_name}<T> where T: {service_name} + Send + Sync + 'static {{
+            impl<T, A> ::volo::service::Service<::volo_thrift::context::ServerContext<A>, ::volo_thrift::Bytes> for {server_name}<T> where T: {service_name} + Send + Sync + 'static, A: ::volo::net::Addr {{
                 type Response = ::volo_thrift::Bytes;
                 type Error = ::volo_thrift::ServerError;
 
-                async fn call<'s, 'cx>(&'s self, cx: &'cx mut ::volo_thrift::context::ServerContext, payload: ::volo_thrift::Bytes) -> ::std::result::Result<Self::Response, Self::Error> {{
+                async fn call<'s, 'cx>(&'s self, cx: &'cx mut ::volo_thrift::context::ServerContext<A>, payload: ::volo_thrift::Bytes) -> ::std::result::Result<Self::Response, Self::Error> {{
                     use ::volo::context::Context;
 
                     // Reconstruct TMessageIdentifier from context (zero-copy, message header already parsed)
@@ -728,29 +718,29 @@ impl pilota_build::CodegenBackend for VoloThriftBackend {
         let client_string = format!(
             r#" pub struct {mk_client_name};
 
-            pub type {client_name} = {generic_client_name}<::volo::service::BoxCloneService<::volo_thrift::context::ClientContext, {req_send_name}, ::std::option::Option<{res_recv_name}>, ::volo_thrift::ClientError>>;
+            pub type {client_name}<A = ::std::net::SocketAddr> = {generic_client_name}<::volo::service::BoxCloneService<::volo_thrift::context::ClientContext<A>, {req_send_name}, ::std::option::Option<{res_recv_name}>, ::volo_thrift::ClientError>, A>;
 
-            impl<S> ::volo::client::MkClient<::volo_thrift::Client<S>> for {mk_client_name} {{
-                type Target = {generic_client_name}<S>;
-                fn mk_client(&self, service: ::volo_thrift::Client<S>) -> Self::Target {{
+            impl<S, A> ::volo::client::MkClient<::volo_thrift::Client<S, A>> for {mk_client_name} where A: ::volo::net::Addr {{
+                type Target = {generic_client_name}<S, A>;
+                fn mk_client(&self, service: ::volo_thrift::Client<S, A>) -> Self::Target {{
                     {generic_client_name}(service)
                 }}
             }}
 
             #[derive(Clone)]
-            pub struct {generic_client_name}<S>(pub ::volo_thrift::Client<S>);
+            pub struct {generic_client_name}<S, A: ::volo::net::Addr = ::std::net::SocketAddr>(pub ::volo_thrift::Client<S, A>);
 
-            pub struct {oneshot_client_name}<S>(pub ::volo_thrift::Client<S>);
+            pub struct {oneshot_client_name}<S, A: ::volo::net::Addr = ::std::net::SocketAddr>(pub ::volo_thrift::Client<S, A>);
 
-            impl<S: ::volo::service::Service<::volo_thrift::context::ClientContext, {req_send_name}, Response = ::std::option::Option<{res_recv_name}>, Error = ::volo_thrift::ClientError> + Send + Sync + 'static> {generic_client_name}<S> {{
-                pub fn with_callopt<Opt: ::volo::client::Apply<::volo_thrift::context::ClientContext>>(self, opt: Opt) -> {oneshot_client_name}<::volo::client::WithOptService<S, Opt>> {{
+            impl<S, A> {generic_client_name}<S, A> where S: ::volo::service::Service<::volo_thrift::context::ClientContext<A>, {req_send_name}, Response = ::std::option::Option<{res_recv_name}>, Error = ::volo_thrift::ClientError> + Send + Sync + 'static, A: ::volo::net::Addr {{
+                pub fn with_callopt<Opt>(self, opt: Opt) -> {oneshot_client_name}<::volo::client::WithOptService<S, Opt>, A> where Opt: ::volo::client::Apply<::volo_thrift::context::ClientContext<A>> {{
                     {oneshot_client_name}(self.0.with_opt(opt))
                 }}
 
                 {client_methods}
             }}
 
-            impl<S: ::volo::client::OneShotService<::volo_thrift::context::ClientContext, {req_send_name}, Response = ::std::option::Option<{res_recv_name}>, Error = ::volo_thrift::ClientError> + Send + Sync + 'static> {oneshot_client_name}<S> {{
+            impl<S, A> {oneshot_client_name}<S, A> where S: ::volo::client::OneShotService<::volo_thrift::context::ClientContext<A>, {req_send_name}, Response = ::std::option::Option<{res_recv_name}>, Error = ::volo_thrift::ClientError> + Send + Sync + 'static, A: ::volo::net::Addr {{
                 {oneshot_client_methods}
             }}
 
@@ -766,7 +756,7 @@ impl pilota_build::CodegenBackend for VoloThriftBackend {
                     {res_recv_name},
                     ::volo::net::dial::DefaultMakeTransport,
                     ::volo_thrift::codec::default::DefaultMakeCodec<::volo_thrift::codec::default::ttheader::MakeTTHeaderCodec<::volo_thrift::codec::default::framed::MakeFramedCodec<::volo_thrift::codec::default::thrift::MakeThriftCodec>>>,
-                    ::volo::loadbalance::LbConfig<::volo::loadbalance::random::WeightedRandomBalance<()>, ::volo::discovery::DummyDiscover>,
+                    ::volo::loadbalance::DefaultLbConfig,
                 >
                 {{
                     ::volo_thrift::client::ClientBuilder::new(service_name, {mk_client_name})

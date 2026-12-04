@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use motore::{Service, layer::Layer};
+use volo::net::Addr;
 
 use crate::{context::ServerContext, request::Request, response::Response, server::IntoResponse};
 
@@ -65,16 +66,17 @@ where
     }
 }
 
-trait TimeoutHandler<'r> {
-    fn call(self, cx: &'r ServerContext) -> Response;
+trait TimeoutHandler<'r, A: Addr> {
+    fn call(self, cx: &'r ServerContext<A>) -> Response;
 }
 
-impl<'r, F, R> TimeoutHandler<'r> for F
+impl<'r, F, R, A> TimeoutHandler<'r, A> for F
 where
-    F: FnOnce(&'r ServerContext) -> R + 'r,
+    F: FnOnce(&'r ServerContext<A>) -> R + 'r,
     R: IntoResponse + 'r,
+    A: Addr,
 {
-    fn call(self, cx: &'r ServerContext) -> Response {
+    fn call(self, cx: &'r ServerContext<A>) -> Response {
         self(cx).into_response()
     }
 }
@@ -89,20 +91,21 @@ pub struct Timeout<S, H> {
     handler: H,
 }
 
-impl<S, B, H> Service<ServerContext, Request<B>> for Timeout<S, H>
+impl<S, B, H, A> Service<ServerContext<A>, Request<B>> for Timeout<S, H>
 where
-    S: Service<ServerContext, Request<B>> + Send + Sync + 'static,
+    S: Service<ServerContext<A>, Request<B>> + Send + Sync + 'static,
     S::Response: IntoResponse,
     S::Error: IntoResponse,
     B: Send,
-    H: for<'r> TimeoutHandler<'r> + Clone + Sync,
+    H: for<'r> TimeoutHandler<'r, A> + Clone + Sync,
+    A: Addr,
 {
     type Response = Response;
     type Error = S::Error;
 
     async fn call(
         &self,
-        cx: &mut ServerContext,
+        cx: &mut ServerContext<A>,
         req: Request<B>,
     ) -> Result<Self::Response, Self::Error> {
         let fut_service = self.service.call(cx, req);

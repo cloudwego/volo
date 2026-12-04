@@ -51,10 +51,12 @@
 //! });
 //! ```
 
+use std::net::SocketAddr;
+
 use ahash::AHashMap;
 use motore::{BoxCloneService, service::Service};
 use pilota::thrift::{ApplicationException, ApplicationExceptionKind};
-use volo::FastStr;
+use volo::{FastStr, net::Addr};
 
 use crate::{
     Bytes, ServerError,
@@ -78,7 +80,7 @@ pub trait NamedService {
     const NAME: &'static str;
 }
 
-type BoxedService = BoxCloneService<ServerContext, Bytes, Bytes, ServerError>;
+type BoxedService<A> = BoxCloneService<ServerContext<A>, Bytes, Bytes, ServerError>;
 
 /// A router for multiple Thrift services.
 ///
@@ -102,19 +104,28 @@ type BoxedService = BoxCloneService<ServerContext, Bytes, Bytes, ServerError>;
 ///     .run(addr)
 ///     .await?;
 /// ```
-pub struct Router {
-    services: AHashMap<FastStr, BoxedService>,
-    default_service: Option<BoxedService>,
+///
+/// `A` is the address type of the server's contexts; it defaults to [`SocketAddr`], the address
+/// of the built-in socket transport.
+pub struct Router<A: Addr = SocketAddr> {
+    services: AHashMap<FastStr, BoxedService<A>>,
+    default_service: Option<BoxedService<A>>,
 }
 
-impl Default for Router {
+impl<A> Default for Router<A>
+where
+    A: Addr,
+{
     #[inline]
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Clone for Router {
+impl<A> Clone for Router<A>
+where
+    A: Addr,
+{
     #[inline]
     fn clone(&self) -> Self {
         Self {
@@ -124,7 +135,10 @@ impl Clone for Router {
     }
 }
 
-impl Router {
+impl<A> Router<A>
+where
+    A: Addr,
+{
     /// Creates a new empty router.
     pub fn new() -> Self {
         Self {
@@ -142,7 +156,7 @@ impl Router {
     /// The service is also registered by its name for explicit routing.
     pub fn with_default_service<S>(mut self, service: S) -> Self
     where
-        S: Service<ServerContext, Bytes, Response = Bytes, Error = ServerError>
+        S: Service<ServerContext<A>, Bytes, Response = Bytes, Error = ServerError>
             + NamedService
             + Clone
             + Send
@@ -162,7 +176,7 @@ impl Router {
     /// matches the service's name (from [`NamedService::NAME`]).
     pub fn add_service<S>(mut self, service: S) -> Self
     where
-        S: Service<ServerContext, Bytes, Response = Bytes, Error = ServerError>
+        S: Service<ServerContext<A>, Bytes, Response = Bytes, Error = ServerError>
             + NamedService
             + Clone
             + Send
@@ -185,14 +199,17 @@ impl Router {
     }
 }
 
-impl Service<ServerContext, Bytes> for Router {
+impl<A> Service<ServerContext<A>, Bytes> for Router<A>
+where
+    A: Addr,
+{
     type Response = Bytes;
     type Error = ServerError;
 
     #[inline]
     async fn call(
         &self,
-        cx: &mut ServerContext,
+        cx: &mut ServerContext<A>,
         payload: Bytes,
     ) -> Result<Self::Response, Self::Error> {
         // Get the IDL service name from context (set by TTHeader decoder)
@@ -216,7 +233,10 @@ impl Service<ServerContext, Bytes> for Router {
     }
 }
 
-impl std::fmt::Debug for Router {
+impl<A> std::fmt::Debug for Router<A>
+where
+    A: Addr,
+{
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Router")
             .field("services", &self.services.keys().collect::<Vec<_>>())
@@ -275,7 +295,7 @@ mod tests {
 
     #[test]
     fn test_router_new() {
-        let router = Router::new();
+        let router: Router = Router::new();
         assert_eq!(router.service_count(), 0);
         assert!(!router.has_default_service());
     }

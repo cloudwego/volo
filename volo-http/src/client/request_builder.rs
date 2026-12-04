@@ -2,7 +2,7 @@
 //!
 //! See [`RequestBuilder`] for more details.
 
-use std::{borrow::Cow, error::Error};
+use std::{borrow::Cow, error::Error, net::SocketAddr};
 
 use faststr::FastStr;
 use http::{
@@ -14,7 +14,7 @@ use http::{
 use motore::layer::Layer;
 use volo::{
     client::{Apply, OneShotService, WithOptService},
-    net::Address,
+    net::Addr,
 };
 
 use super::{CallOpt, insert_header, target::Target};
@@ -31,15 +31,20 @@ use crate::{
 };
 
 /// The builder for building a request.
-pub struct RequestBuilder<S, B = Body> {
+///
+/// `A` is the address type of the client's transport; it defaults to [`SocketAddr`].
+pub struct RequestBuilder<S, B = Body, A: Addr = SocketAddr> {
     inner: S,
-    target: Target,
+    target: Target<A>,
     version: Option<Version>,
     request: Request<B>,
     status: Result<()>,
 }
 
-impl<S> RequestBuilder<S> {
+impl<S, A> RequestBuilder<S, Body, A>
+where
+    A: Addr,
+{
     pub(super) fn new(inner: S) -> Self {
         Self {
             inner,
@@ -153,7 +158,10 @@ impl<S> RequestBuilder<S> {
     }
 }
 
-impl<S, B> RequestBuilder<S, B> {
+impl<S, B, A> RequestBuilder<S, B, A>
+where
+    A: Addr,
+{
     /// Set method for the request.
     pub fn method(mut self, method: Method) -> Self {
         *self.request.method_mut() = method;
@@ -171,8 +179,8 @@ impl<S, B> RequestBuilder<S, B> {
     /// empty and it will be resolved as the target address. The path and query must exist and they
     /// are used to build the request uri.
     ///
-    /// Note that only path and query will be set to the request uri. For setting the full uri, use
-    /// `full_uri` instead.
+    /// Note that only the path and query are set on the request uri; the scheme and host, if
+    /// given, become the request target.
     pub fn uri<U>(mut self, uri: U) -> Self
     where
         U: TryInto<Uri>,
@@ -247,7 +255,8 @@ impl<S, B> RequestBuilder<S, B> {
 
     /// Set version of the HTTP request.
     ///
-    /// If it is not set, the request will use HTTP/2 if it is enabled and supported by default.
+    /// If it is not set, the request uses HTTP/1.1 when the `http1` feature is enabled, and HTTP/2
+    /// otherwise.
     pub fn version(mut self, version: Version) -> Self {
         self.version = Some(version);
         self
@@ -288,11 +297,14 @@ impl<S, B> RequestBuilder<S, B> {
     }
 
     /// Set target address for the request.
-    pub fn address<A>(mut self, address: A) -> Self
+    ///
+    /// A socket address is a remote target over plain HTTP; any other address of the client's
+    /// transport is given as [`Target::Address`].
+    pub fn address<T>(mut self, address: T) -> Self
     where
-        A: Into<Address>,
+        T: Into<Target<A>>,
     {
-        self.target = Target::from(address.into());
+        self.target = address.into();
         self
     }
 
@@ -340,17 +352,17 @@ impl<S, B> RequestBuilder<S, B> {
     }
 
     /// Get a reference to [`Target`].
-    pub fn target_ref(&self) -> &Target {
+    pub fn target_ref(&self) -> &Target<A> {
         &self.target
     }
 
     /// Get a mutable reference to [`Target`].
-    pub fn target_mut(&mut self) -> &mut Target {
+    pub fn target_mut(&mut self) -> &mut Target<A> {
         &mut self.target
     }
 
     /// Set a request body.
-    pub fn body<B2>(self, body: B2) -> RequestBuilder<S, B2> {
+    pub fn body<B2>(self, body: B2) -> RequestBuilder<S, B2, A> {
         let (parts, _) = self.request.into_parts();
         let request = Request::from_parts(parts, body);
 
@@ -371,7 +383,7 @@ impl<S, B> RequestBuilder<S, B> {
     /// Add a new [`Layer`] to the front of request builder.
     ///
     /// Note that the [`Layer`] generated `Service` should be a [`OneShotService`].
-    pub fn layer<L>(self, layer: L) -> RequestBuilder<L::Service, B>
+    pub fn layer<L>(self, layer: L) -> RequestBuilder<L::Service, B, A>
     where
         L: Layer<S>,
     {
@@ -385,7 +397,10 @@ impl<S, B> RequestBuilder<S, B> {
     }
 
     /// Apply a [`CallOpt`] to the request.
-    pub fn with_callopt(self, callopt: CallOpt) -> RequestBuilder<WithOptService<S, CallOpt>, B> {
+    pub fn with_callopt(
+        self,
+        callopt: CallOpt,
+    ) -> RequestBuilder<WithOptService<S, CallOpt>, B, A> {
         self.layer(WithOptLayer::new(callopt))
     }
 
@@ -408,7 +423,7 @@ impl<S, B> RequestBuilder<S, B> {
     pub async fn send<RespBody>(mut self) -> Result<Response<RespBody>>
     where
         S: OneShotService<
-                ClientContext,
+                ClientContext<A>,
                 Request<B>,
                 Response = Response<RespBody>,
                 Error = ClientError,
@@ -446,8 +461,6 @@ impl<S> Layer<S> for WithOptLayer {
 
 #[cfg(all(test, feature = "multipart"))]
 mod tests {
-    use std::future::Future;
-
     use http::header::CONTENT_TYPE;
     use motore::service::Service;
 
@@ -463,37 +476,31 @@ mod tests {
         type Response = Response;
         type Error = ClientError;
 
-        fn call(
-            &self,
-            _: &mut ClientContext,
-            req: Request,
-        ) -> impl Future<Output = Result<Self::Response>> + Send {
-            async move {
-                assert_eq!(req.method(), Method::POST);
-                assert_eq!(req.uri(), "/upload");
+        async fn call(&self, _: &mut ClientContext, req: Request) -> Result<Self::Response> {
+            assert_eq!(req.method(), Method::POST);
+            assert_eq!(req.uri(), "/upload");
 
-                let content_type = req
-                    .headers()
-                    .get(CONTENT_TYPE)
-                    .expect("multipart should set content-type")
-                    .to_str()
-                    .unwrap()
-                    .to_owned();
-                let boundary = content_type
-                    .strip_prefix("multipart/form-data; boundary=")
-                    .expect("content-type should include multipart boundary")
-                    .to_owned();
+            let content_type = req
+                .headers()
+                .get(CONTENT_TYPE)
+                .expect("multipart should set content-type")
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let boundary = content_type
+                .strip_prefix("multipart/form-data; boundary=")
+                .expect("content-type should include multipart boundary")
+                .to_owned();
 
-                let (_, body) = req.into_parts();
-                let body = body.into_string().await.unwrap();
-                let expected = format!(
-                    "--{boundary}\r\nContent-Disposition: form-data; \
-                     name=\"field\"\r\n\r\nvalue\r\n--{boundary}--\r\n"
-                );
-                assert_eq!(body, expected);
+            let (_, body) = req.into_parts();
+            let body = body.into_string().await.unwrap();
+            let expected = format!(
+                "--{boundary}\r\nContent-Disposition: form-data; \
+                 name=\"field\"\r\n\r\nvalue\r\n--{boundary}--\r\n"
+            );
+            assert_eq!(body, expected);
 
-                Ok(Response::default())
-            }
+            Ok(Response::default())
         }
     }
 

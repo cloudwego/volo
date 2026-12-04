@@ -10,10 +10,14 @@ use http::{
     version::Version,
 };
 use motore::{layer::Layer, service::Service};
-use volo::{client::Apply, context::Context};
+use volo::{client::Apply, context::Context, net::Addr};
 
 use crate::{
-    client::{Target, target::RemoteHost, utils::is_default_port},
+    client::{
+        Target,
+        target::{RemoteHost, RemoteTarget},
+        utils::is_default_port,
+    },
     context::ClientContext,
     error::{
         ClientError,
@@ -25,8 +29,11 @@ use crate::{
 /// A [`Layer`] implements HTTP/1.1 proxy defined by [RFC 7230][rfc7230].
 ///
 /// [rfc7230]: https://datatracker.ietf.org/doc/html/rfc7230
+///
+/// The proxy is a host name or IP address and a port, given as a URI: a remote target resolved
+/// like any other, whatever the address type of the client's transport.
 pub struct HttpProxy {
-    target: Option<Target>,
+    target: Option<RemoteTarget>,
 }
 
 impl<S> Layer<S> for HttpProxy {
@@ -44,7 +51,7 @@ impl<S> Layer<S> for HttpProxy {
 #[derive(Debug)]
 pub struct GatewayError {
     inner: ClientError,
-    gateway: Target,
+    gateway: RemoteTarget,
 }
 
 impl fmt::Display for GatewayError {
@@ -63,7 +70,7 @@ impl std::error::Error for GatewayError {
     }
 }
 
-fn parse_uri(uri: Uri) -> Option<Target> {
+fn parse_uri(uri: Uri) -> Option<RemoteTarget> {
     if let Some(scheme) = uri.scheme() {
         if scheme != &Scheme::HTTP {
             tracing::warn!(
@@ -73,7 +80,7 @@ fn parse_uri(uri: Uri) -> Option<Target> {
             return None;
         }
     }
-    let target = match Target::from_uri(&uri) {
+    let target = match RemoteTarget::from_uri(&uri) {
         Ok(target) => target,
         Err(err) => {
             tracing::warn!("[Volo-HTTP] HttpProxy: failed to parse uri `{uri}`: {err}");
@@ -131,11 +138,14 @@ impl HttpProxy {
 /// Refer to [`HttpProxy`] for more details.
 pub struct HttpProxyService<S> {
     inner: S,
-    target: Option<Target>,
+    target: Option<RemoteTarget>,
 }
 
 impl<S> HttpProxyService<S> {
-    fn update_req<B>(&self, cx: &mut ClientContext, req: &mut Request<B>) -> Option<Target> {
+    fn update_req<B, A>(&self, cx: &mut ClientContext<A>, req: &mut Request<B>) -> Option<Target<A>>
+    where
+        A: Addr,
+    {
         let Some(target) = &self.target else {
             return None;
         };
@@ -189,8 +199,7 @@ impl<S> HttpProxyService<S> {
         // Only the transport target becomes the proxy. HttpProxy::call owns restoring the logical
         // upstream after the inner call returns.
         cx.rpc_info_mut().callee_mut().clear();
-        let old_target = target
-            .to_owned()
+        let old_target = Target::Remote(target.clone())
             .apply_and_replace(cx)
             .expect("infallible: failed to parse target in HttpProxy");
 
@@ -198,12 +207,14 @@ impl<S> HttpProxyService<S> {
     }
 }
 
-fn gen_authority(target: &Target) -> Option<String> {
+fn gen_authority<A>(target: &Target<A>) -> Option<String>
+where
+    A: Addr,
+{
     let rt = match target {
         Target::None => return None,
         Target::Remote(rt) => rt,
-        #[cfg(target_family = "unix")]
-        Target::Local(_) => return None,
+        Target::Address(_) => return None,
     };
     let default_port = is_default_port(&rt.scheme, rt.port);
     let host = match &rt.host {
@@ -235,22 +246,26 @@ fn gen_authority(target: &Target) -> Option<String> {
     Some(host)
 }
 
-fn restore_target(cx: &mut ClientContext, target: Target) -> Result<()> {
+fn restore_target<A>(cx: &mut ClientContext<A>, target: Target<A>) -> Result<()>
+where
+    A: Addr,
+{
     cx.rpc_info_mut().callee_mut().clear();
     target.apply(cx)
 }
 
-impl<B, S> Service<ClientContext, Request<B>> for HttpProxyService<S>
+impl<B, S, A> Service<ClientContext<A>, Request<B>> for HttpProxyService<S>
 where
     B: Send,
-    S: Service<ClientContext, Request<B>, Error = ClientError> + Send + Sync,
+    S: Service<ClientContext<A>, Request<B>, Error = ClientError> + Send + Sync,
+    A: Addr,
 {
     type Response = S::Response;
     type Error = S::Error;
 
     async fn call(
         &self,
-        cx: &mut ClientContext,
+        cx: &mut ClientContext<A>,
         mut req: Request<B>,
     ) -> Result<Self::Response, Self::Error> {
         let old_target = self.update_req(cx, &mut req);
@@ -269,7 +284,7 @@ where
                 if let Some(target) = &self.target {
                     let err = GatewayError {
                         inner: e,
-                        gateway: target.to_owned(),
+                        gateway: target.clone(),
                     };
                     Err(request_error(err))
                 } else {

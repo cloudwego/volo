@@ -1,27 +1,31 @@
 //! Context and its utilities of client
 
-use std::time::Duration;
+use std::{net::SocketAddr, time::Duration};
 
 use chrono::{DateTime, Local};
 use volo::{
     context::{Reusable, Role, RpcCx, RpcInfo},
+    net::Addr,
     newtype_impl_context,
 };
 
-use crate::{
-    client::Target,
-    utils::macros::{impl_deref_and_deref_mut, stat_impl},
-};
+use crate::{client::Target, utils::macros::stat_impl};
 
 /// RPC context of http client
+///
+/// `A` is the address type of the transport the client dials with; it defaults to [`SocketAddr`],
+/// the address of the built-in TCP transport.
 #[derive(Debug)]
-pub struct ClientContext(pub(crate) RpcCx<ClientCxInner, Config>);
+pub struct ClientContext<A: Addr = SocketAddr>(pub(crate) RpcCx<ClientCxInner<A>, Config, A>);
 
-impl ClientContext {
+impl<A> ClientContext<A>
+where
+    A: Addr,
+{
     /// Create a new [`ClientContext`]
     pub fn new() -> Self {
         Self(RpcCx::new(
-            RpcInfo::<Config>::with_role(Role::Client),
+            RpcInfo::<Config, A>::with_role(Role::Client),
             ClientCxInner {
                 target: Target::None,
                 stats: ClientStats::default(),
@@ -30,21 +34,43 @@ impl ClientContext {
     }
 }
 
-impl Default for ClientContext {
+impl<A> Default for ClientContext<A>
+where
+    A: Addr,
+{
     fn default() -> Self {
         Self::new()
     }
 }
 
-newtype_impl_context!(ClientContext, Config, 0);
+newtype_impl_context!(ClientContext<A>, Config, 0);
 
-impl_deref_and_deref_mut!(ClientContext, RpcCx<ClientCxInner, Config>, 0);
+impl<A> std::ops::Deref for ClientContext<A>
+where
+    A: Addr,
+{
+    type Target = RpcCx<ClientCxInner<A>, Config, A>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<A> std::ops::DerefMut for ClientContext<A>
+where
+    A: Addr,
+{
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
 
 /// Inner details of [`ClientContext`]
 #[derive(Debug)]
-pub struct ClientCxInner {
+pub struct ClientCxInner<A: Addr = SocketAddr> {
     /// Target of the current request
-    target: Target,
+    target: Target<A>,
 
     /// Statistics of client
     ///
@@ -52,13 +78,16 @@ pub struct ClientCxInner {
     pub stats: ClientStats,
 }
 
-impl ClientCxInner {
+impl<A> ClientCxInner<A>
+where
+    A: Addr,
+{
     /// Get [`Target`] of current request context.
-    pub fn target(&self) -> &Target {
+    pub fn target(&self) -> &Target<A> {
         &self.target
     }
 
-    pub(crate) fn replace_target(&mut self, target: Target) -> Target {
+    pub(crate) fn replace_target(&mut self, target: Target<A>) -> Target<A> {
         std::mem::replace(&mut self.target, target)
     }
 }

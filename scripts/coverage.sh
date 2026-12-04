@@ -4,6 +4,9 @@ set -o errexit
 set -o nounset
 set -o pipefail
 
+# shmipc only runs on Linux; pass --no-shmipc elsewhere, as for scripts/clippy-and-test.sh.
+RUN_SHMIPC="yes"
+
 IGNORE_REGEX='(^|[\\/])(benches|tests?|examples|target|gen|test_data)([\\/])|(^|[\\/])build\\.rs$|(^|[\\/])\\.cargo[\\/]registry'
 
 run_nextest() {
@@ -29,6 +32,15 @@ report_all() {
 }
 
 main() {
+  for arg in "$@"; do
+    case "${arg}" in
+    --no-shmipc)
+      RUN_SHMIPC="no"
+      echo "info: shmipc will be ignored"
+      ;;
+    esac
+  done
+
   # 1. clean up previous coverage data
   cargo llvm-cov clean --workspace || true
 
@@ -37,6 +49,11 @@ main() {
 
   # 2.run tests with coverage, align with scripts/clippy-and-test.sh
   run_nextest volo-thrift
+  run_nextest volo-thrift 'multiplex'
+  if [ "${RUN_SHMIPC}" = "yes" ]; then
+    run_nextest volo-shmipc
+  fi
+  run_nextest volo-unixsocket
   run_nextest volo-grpc 'rustls'
   run_nextest volo-http 'client,server,http1,query,form,json,tls,cookie,multipart,ws'
   run_nextest volo-http 'client,server,http2,query,form,json,tls,cookie,multipart,ws'

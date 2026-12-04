@@ -46,13 +46,7 @@ http-body.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "server", "http2"] }
 hyper-timeout.workspace = true
-hyper-util = { workspace = true, features = [
-  "tokio",
-  "client",
-  "client-legacy",
-  "server",
-  "http2",
-] }
+hyper-util = { workspace = true, features = ["tokio", "server", "http2"] }
 linkedbytes.workspace = true
 matchit.workspace = true
 paste.workspace = true
@@ -74,8 +68,6 @@ tower = { workspace = true, features = [
 ] }
 tracing.workspace = true
 
-tokio-rustls = { workspace = true, optional = true }
-tokio-native-tls = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -89,8 +81,8 @@ zstd = ["dep:zstd", "compress"]
 compress = ["dep:flate2"]
 
 __tls = []
-rustls = ["__tls", "dep:tokio-rustls", "volo/rustls"]
-native-tls = ["__tls", "dep:tokio-native-tls", "volo/native-tls"]
+rustls = ["__tls", "volo/rustls"]
+native-tls = ["__tls", "volo/native-tls"]
 native-tls-vendored = ["native-tls", "volo/native-tls-vendored"]
 
 grpc-web = ["dep:tonic", "dep:tonic-web"]

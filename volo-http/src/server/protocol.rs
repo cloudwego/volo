@@ -1,6 +1,6 @@
 //! Protocol related types.
 //!
-//! For more details, refer to [`Http1Config`] and [`Http2Config`].
+//! For more details, refer to `Http1Config` (feature `http1`) and `Http2Config` (feature `http2`).
 //!
 //! And in most cases, users do not need to pay attention to this mod.
 

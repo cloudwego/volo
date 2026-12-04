@@ -85,10 +85,6 @@ rand = { workspace = true, optional = true }
 tungstenite = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true, optional = true }
 
-# tls optional
-tokio-rustls = { workspace = true, optional = true }
-tokio-native-tls = { workspace = true, optional = true }
-
 [dev-dependencies]
 async-stream.workspace = true
 libc.workspace = true
@@ -148,8 +144,8 @@ ws = ["dep:tungstenite", "dep:tokio-tungstenite"]
 
 tls = ["rustls"]
 __tls = []
-rustls = ["__tls", "dep:tokio-rustls", "volo/rustls"]
-native-tls = ["__tls", "dep:tokio-native-tls", "volo/native-tls"]
+rustls = ["__tls", "volo/rustls"]
+native-tls = ["__tls", "volo/native-tls"]
 native-tls-vendored = ["native-tls", "volo/native-tls-vendored"]
 
 [package.metadata.docs.rs]

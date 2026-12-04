@@ -285,7 +285,7 @@ impl RetryOnStatus {
     pub fn client_error() -> Self {
         Self {
             client_error: true,
-            server_error: true,
+            server_error: false,
             max_retry: Self::DEFAULT_MAX_RETRY,
             sleep_time: Self::DEFAULT_SLEEP_TIME,
         }
@@ -294,7 +294,7 @@ impl RetryOnStatus {
     /// Create a [`RetryOnStatus`] layer that retry for server error status code (5XX).
     pub fn server_error() -> Self {
         Self {
-            client_error: true,
+            client_error: false,
             server_error: true,
             max_retry: Self::DEFAULT_MAX_RETRY,
             sleep_time: Self::DEFAULT_SLEEP_TIME,

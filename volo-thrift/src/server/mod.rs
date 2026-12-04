@@ -1,5 +1,6 @@
 use std::{
     marker::PhantomData,
+    net::SocketAddr,
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
@@ -16,14 +17,10 @@ use tokio::{
     sync::Notify,
 };
 use tracing::{info, trace};
-#[cfg(feature = "shmipc")]
-use volo::net::shmipc_fallback::ShmipcAddressWithFallback;
+#[cfg(feature = "multiplex")]
+use volo::net::ext::ConnHandle;
 use volo::{
-    net::{
-        Address,
-        conn::{OwnedReadHalf, OwnedWriteHalf},
-        incoming::Incoming,
-    },
+    net::{Addr, conn::Connection, ext::AsyncExt, incoming::Incoming},
     service::BoxService,
 };
 
@@ -46,13 +43,18 @@ pub use router::{NamedService, Router};
 
 /// This is unstable now and may be changed in the future.
 #[doc(hidden)]
-pub type TraceFn = fn(&ServerContext);
+pub type TraceFn<A = SocketAddr> = fn(&ServerContext<A>);
 
-pub struct Server<S, L, Req, MkC, SP> {
+/// A thrift server.
+///
+/// `A` is the address type of the transport the server listens on; it defaults to [`SocketAddr`],
+/// the address of the built-in socket transport, and is fixed by the listener passed to
+/// [`run`](Self::run), whose connections must report peers of that type.
+pub struct Server<S, L, Req, MkC, SP, A: Addr = SocketAddr> {
     service: S,
     layer: L,
     make_codec: MkC,
-    stat_tracer: Vec<TraceFn>,
+    stat_tracer: Vec<TraceFn<A>>,
     #[cfg(feature = "multiplex")]
     multiplex: bool,
     span_provider: SP,
@@ -60,18 +62,21 @@ pub struct Server<S, L, Req, MkC, SP> {
     _marker: PhantomData<Req>,
 }
 
-impl<S, Req>
+impl<S, Req, A>
     Server<
         S,
         Identity,
         Req,
         DefaultMakeCodec<MakeTTHeaderCodec<MakeFramedCodec<MakeThriftCodec>>>,
         DefaultProvider,
+        A,
     >
+where
+    A: Addr,
 {
     pub fn new(service: S) -> Self
     where
-        S: Service<ServerContext, Req>,
+        S: Service<ServerContext<A>, Req>,
     {
         Self {
             make_codec: DefaultMakeCodec::default(),
@@ -87,14 +92,17 @@ impl<S, Req>
     }
 }
 
-impl
+impl<A>
     Server<
-        Router,
+        Router<A>,
         Identity,
         bytes::Bytes,
         DefaultMakeCodec<MakeTTHeaderCodec<MakeFramedCodec<MakeThriftCodec>>>,
         DefaultProvider,
+        A,
     >
+where
+    A: Addr,
 {
     /// Creates a new server with a multi-service router.
     ///
@@ -117,7 +125,7 @@ impl
     ///     .run(addr)
     ///     .await?;
     /// ```
-    pub fn with_router(router: Router) -> Self {
+    pub fn with_router(router: Router<A>) -> Self {
         Self {
             make_codec: DefaultMakeCodec::default(),
             service: router,
@@ -132,11 +140,14 @@ impl
     }
 }
 
-impl<S, L, Req, MkC, SP> Server<S, L, Req, MkC, SP> {
+impl<S, L, Req, MkC, SP, A> Server<S, L, Req, MkC, SP, A>
+where
+    A: Addr,
+{
     /// Register shutdown hook.
     ///
-    /// Hook functions will be called just before volo's own gracefull existing code starts,
-    /// in reverse order of registration.
+    /// Hook functions will be called just before volo's own graceful exit code starts, in the
+    /// order they were registered.
     pub fn register_shutdown_hook(
         mut self,
         hook: impl FnOnce() -> BoxFuture<'static, ()> + 'static + Send,
@@ -156,7 +167,7 @@ impl<S, L, Req, MkC, SP> Server<S, L, Req, MkC, SP> {
     /// The current order is: foo -> bar (the request will come to foo first, and then bar).
     ///
     /// After we call `.layer(baz)`, we will get: foo -> bar -> baz.
-    pub fn layer<Inner>(self, layer: Inner) -> Server<S, Stack<Inner, L>, Req, MkC, SP> {
+    pub fn layer<Inner>(self, layer: Inner) -> Server<S, Stack<Inner, L>, Req, MkC, SP, A> {
         Server {
             layer: Stack::new(layer, self.layer),
             service: self.service,
@@ -181,7 +192,7 @@ impl<S, L, Req, MkC, SP> Server<S, L, Req, MkC, SP> {
     /// The current order is: foo -> bar (the request will come to foo first, and then bar).
     ///
     /// After we call `.layer_front(baz)`, we will get: baz -> foo -> bar.
-    pub fn layer_front<Front>(self, layer: Front) -> Server<S, Stack<L, Front>, Req, MkC, SP> {
+    pub fn layer_front<Front>(self, layer: Front) -> Server<S, Stack<L, Front>, Req, MkC, SP, A> {
         Server {
             layer: Stack::new(self.layer, layer),
             service: self.service,
@@ -197,7 +208,7 @@ impl<S, L, Req, MkC, SP> Server<S, L, Req, MkC, SP> {
 
     /// This is unstable now and may be changed in the future.
     #[doc(hidden)]
-    pub fn stat_tracer(mut self, trace_fn: TraceFn) -> Self {
+    pub fn stat_tracer(mut self, trace_fn: TraceFn<A>) -> Self {
         self.stat_tracer.push(trace_fn);
         self
     }
@@ -210,7 +221,10 @@ impl<S, L, Req, MkC, SP> Server<S, L, Req, MkC, SP> {
     /// If you only want to transform metadata across microservices, you can use [`metainfo`] to do
     /// this.
     #[doc(hidden)]
-    pub fn make_codec<MakeCodec>(self, make_codec: MakeCodec) -> Server<S, L, Req, MakeCodec, SP> {
+    pub fn make_codec<MakeCodec>(
+        self,
+        make_codec: MakeCodec,
+    ) -> Server<S, L, Req, MakeCodec, SP, A> {
         Server {
             layer: self.layer,
             service: self.service,
@@ -225,18 +239,24 @@ impl<S, L, Req, MkC, SP> Server<S, L, Req, MkC, SP> {
     }
 
     /// The main entry point for the server.
-    pub async fn run<MI: volo::net::incoming::MakeIncoming>(
-        self,
-        make_incoming: MI,
-    ) -> Result<(), BoxError>
+    ///
+    /// The listener's connections must report peers of the server's address type `A`:
+    /// [`SocketAddr`] for the built-in TCP listener, a transport's own type for its listener, and
+    /// `Either` of both for an [`EitherIncoming`](volo::net::EitherIncoming).
+    pub async fn run<MI>(self, make_incoming: MI) -> Result<(), BoxError>
     where
-        L: Layer<BoxService<ServerContext, Req, S::Response, crate::ServerError>>,
-        MkC: MakeCodec<OwnedReadHalf, OwnedWriteHalf>,
-        L::Service: Service<ServerContext, Req, Response = S::Response, Error = crate::ServerError>
+        MI: volo::net::incoming::MakeIncoming,
+        MI::Incoming: Incoming<Conn: Connection<Address = A>>,
+        L: Layer<BoxService<ServerContext<A>, Req, S::Response, crate::ServerError>>,
+        MkC: MakeCodec<
+                <<MI::Incoming as Incoming>::Conn as Connection>::ReadHalf,
+                <<MI::Incoming as Incoming>::Conn as Connection>::WriteHalf,
+            >,
+        L::Service: Service<ServerContext<A>, Req, Response = S::Response, Error = crate::ServerError>
             + Send
             + 'static
             + Sync,
-        S: Service<ServerContext, Req, Error = crate::ServerError> + Send + 'static + Sync,
+        S: Service<ServerContext<A>, Req, Error = crate::ServerError> + Send + 'static + Sync,
         S::Response: EntryMessage + Send + 'static + Sync,
         Req: EntryMessage + Send + 'static,
         SP: SpanProvider,
@@ -248,7 +268,7 @@ impl<S, L, Req, MkC, SP> Server<S, L, Req, MkC, SP> {
                 .layer(BoxService::new(BizErrorLayer::new().layer(self.service))),
         );
         // TODO(lyf1999): type annotation is needed here, figure out why
-        let stat_tracer: Arc<[TraceFn]> = Arc::from(self.stat_tracer);
+        let stat_tracer: Arc<[TraceFn<A>]> = Arc::from(self.stat_tracer);
 
         let mut incoming = make_incoming.make_incoming().await?;
         info!("[VOLO] server start at: {:?}", incoming);
@@ -272,18 +292,12 @@ impl<S, L, Req, MkC, SP> Server<S, L, Req, MkC, SP> {
                 }
                 match incoming.accept().await {
                     Ok(Some(conn)) => {
-                        let peer_addr = conn.info.peer_addr;
+                        let peer_addr = conn.peer_addr();
                         trace!("[VOLO] accept connection from: {:?}", peer_addr);
-                        let (rh, wh) = conn.stream.into_split();
+                        let (rh, wh) = conn.into_split();
 
                         #[cfg(feature = "multiplex")]
                         if self.multiplex {
-                            #[cfg(feature = "shmipc")]
-                            if peer_addr.as_ref().is_some_and(Address::is_shmipc) {
-                                tracing::error!("multiplex is not supported when using shmipc");
-                                let _ = rh.shmipc_helper().close().await;
-                                continue;
-                            }
                             tokio::spawn(handle_conn_multiplex(
                                 rh,
                                 wh,
@@ -410,44 +424,12 @@ impl<S, L, Req, MkC, SP> Server<S, L, Req, MkC, SP> {
         Ok(())
     }
 
-    #[cfg(feature = "shmipc")]
-    /// Run the server with shmipc and TCP fallback support.
-    ///
-    /// The server will listen on both the shmipc address and the fallback TCP address.
-    /// Clients can connect via either transport.
-    pub async fn run_with_fallback<A1, A2>(
-        self,
-        shmipc_addr: A1,
-        fallback_addr: A2,
-    ) -> Result<(), BoxError>
-    where
-        A1: Into<Address>,
-        A2: volo::net::incoming::MakeIncoming + Send,
-        A2::Incoming: Send,
-        L: Layer<BoxService<ServerContext, Req, S::Response, crate::ServerError>>,
-        MkC: MakeCodec<OwnedReadHalf, OwnedWriteHalf>,
-        L::Service: Service<ServerContext, Req, Response = S::Response, Error = crate::ServerError>
-            + Send
-            + 'static
-            + Sync,
-        S: Service<ServerContext, Req, Error = crate::ServerError> + Send + 'static + Sync,
-        S::Response: EntryMessage + Send + 'static + Sync,
-        Req: EntryMessage + Send + 'static,
-        SP: SpanProvider,
-    {
-        self.run(ShmipcAddressWithFallback {
-            shmipc_addr: shmipc_addr.into(),
-            default_mi: fallback_addr,
-        })
-        .await
-    }
-
     #[cfg(feature = "multiplex")]
     /// Use multiplexing to handle multiple requests in one connection.
     ///
     /// Not recommend for most users.
     #[doc(hidden)]
-    pub fn multiplex(self, multiplex: bool) -> Server<S, L, Req, MkC, SP> {
+    pub fn multiplex(self, multiplex: bool) -> Server<S, L, Req, MkC, SP, A> {
         Server {
             layer: self.layer,
             service: self.service,
@@ -460,7 +442,7 @@ impl<S, L, Req, MkC, SP> Server<S, L, Req, MkC, SP> {
         }
     }
 
-    pub fn span_provider<P: SpanProvider>(self, provider: P) -> Server<S, L, Req, MkC, P> {
+    pub fn span_provider<P: SpanProvider>(self, provider: P) -> Server<S, L, Req, MkC, P, A> {
         Server {
             layer: self.layer,
             service: self.service,
@@ -476,37 +458,36 @@ impl<S, L, Req, MkC, SP> Server<S, L, Req, MkC, SP> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_conn<R, W, Req, Svc, Resp, MkC, SP>(
+async fn handle_conn<R, W, Req, Svc, Resp, MkC, SP, A>(
     rh: R,
     wh: W,
     service: Svc,
     make_codec: MkC,
-    stat_tracer: Arc<[TraceFn]>,
+    stat_tracer: Arc<[TraceFn<A>]>,
     exit_notify: Arc<Notify>,
     exit_mark: Arc<std::sync::atomic::AtomicBool>,
     conn_cnt: Arc<std::sync::atomic::AtomicUsize>,
-    peer_addr: Option<Address>,
+    peer_addr: Option<A>,
     span_provider: SP,
 ) where
-    R: AsyncRead + Unpin + Send + Sync + 'static,
+    R: AsyncRead + AsyncExt + Unpin + Send + Sync + 'static,
     W: AsyncWrite + Unpin + Send + Sync + 'static,
-    Svc: Service<ServerContext, Req, Response = Resp> + Clone + Send + 'static,
+    Svc: Service<ServerContext<A>, Req, Response = Resp> + Clone + Send + 'static,
     Svc::Error: Send,
     Svc::Error: Into<crate::ServerError>,
     Req: EntryMessage + Send + 'static,
     Resp: EntryMessage + Send + 'static,
     MkC: MakeCodec<R, W>,
     SP: SpanProvider,
+    A: Addr,
 {
     conn_cnt.fetch_add(1, Ordering::Relaxed);
     defer! {
         conn_cnt.fetch_sub(1, Ordering::Relaxed);
     }
 
+    let handle = rh.handle();
     let (encoder, decoder) = make_codec.make_codec(rh, wh);
-
-    #[cfg(feature = "shmipc")]
-    let _guard = crate::codec::Decoder::shmipc_helper(&decoder).close_guard();
 
     tracing::trace!(
         "[VOLO] handle conn by ping-pong, peer_addr: {:?}",
@@ -515,6 +496,7 @@ async fn handle_conn<R, W, Req, Svc, Resp, MkC, SP>(
     crate::transport::pingpong::serve(
         encoder,
         decoder,
+        handle,
         exit_notify.notified(),
         exit_mark,
         &service,
@@ -527,25 +509,37 @@ async fn handle_conn<R, W, Req, Svc, Resp, MkC, SP>(
 
 #[cfg(feature = "multiplex")]
 #[allow(clippy::too_many_arguments)]
-async fn handle_conn_multiplex<R, W, Req, Svc, Resp, MkC>(
+async fn handle_conn_multiplex<R, W, Req, Svc, Resp, MkC, A>(
     rh: R,
     wh: W,
     service: Svc,
     make_codec: MkC,
-    stat_tracer: Arc<[TraceFn]>,
+    stat_tracer: Arc<[TraceFn<A>]>,
     exit_notify: Arc<Notify>,
     exit_mark: Arc<std::sync::atomic::AtomicBool>,
     conn_cnt: Arc<std::sync::atomic::AtomicUsize>,
-    peer_addr: Option<Address>,
+    peer_addr: Option<A>,
 ) where
-    R: AsyncRead + Unpin + Send + Sync + 'static,
+    R: AsyncRead + AsyncExt + Unpin + Send + Sync + 'static,
     W: AsyncWrite + Unpin + Send + Sync + 'static,
-    Svc: Service<ServerContext, Req, Response = Resp> + Clone + Send + 'static + Sync,
+    Svc: Service<ServerContext<A>, Req, Response = Resp> + Clone + Send + 'static + Sync,
     Svc::Error: Into<crate::ServerError> + Send,
     Req: EntryMessage + Send + 'static,
     Resp: EntryMessage + Send + 'static,
     MkC: MakeCodec<R, W>,
+    A: Addr,
 {
+    // A connection whose transport cannot multiplex (shmipc) is closed before it is counted.
+    let mut handle = rh.handle();
+    if !handle.supports_multiplex() {
+        tracing::error!(
+            "[VOLO] multiplex is not supported by the transport, peer_addr: {:?}",
+            peer_addr
+        );
+        let _ = handle.close().await;
+        return;
+    }
+
     conn_cnt.fetch_add(1, Ordering::Relaxed);
     defer! {
         conn_cnt.fetch_sub(1, Ordering::Relaxed);

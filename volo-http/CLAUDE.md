@@ -17,7 +17,7 @@ volo-http/src/
 ├── error/
 │   ├── client.rs       # ClientError
 │   └── server.rs       # ExtractBodyError
-├── utils/              # Shared utilities (consts, cookie, extension, json, macros)
+├── utils/              # Shared utilities (consts, cookie, extension, json, lazy, macros, test_helpers)
 ├── server/
 │   ├── mod.rs          # Server struct
 │   ├── handler.rs      # Handler trait
@@ -40,8 +40,8 @@ volo-http/src/
     ├── loadbalance.rs
     ├── sse.rs          # SseReader
     ├── target.rs       # Request target (address/host)
-    ├── layer/          # Timeout, Host, UserAgent, FailOnStatus, HttpProxy
-    └── transport/      # Connector, HTTP1/2, connection pool, TLS
+    ├── layer/          # Timeout, Host, UserAgent, FailOnStatus, FollowRedirect, HttpProxy, TargetLayer
+    └── transport/      # Connector over the client's MakeTransport (plus TLS by scheme), HTTP1/2, connection pool
 ```
 
 ## Key Components
@@ -49,6 +49,10 @@ volo-http/src/
 ### Body
 
 `Body` wraps `Full<Bytes>`, `Incoming`, `Stream`, or `BoxBody`. The `BodyConversion` trait provides `into_bytes()`, `into_vec()`, `into_string()`, `into_faststr()`, and `into_json<T>()`.
+
+### Address type
+
+Every context, router, handler trait and extractor trait is generic over the address type `A: volo::net::Addr` of the transport (`ServerContext<A>`, `ClientContext<A>`, `Router<B, E, A>`, `FromContext<A>`, `FromRequest<B, A>`, `Target<A>`), defaulting to `std::net::SocketAddr`, the built-in TCP transport. `ClientBuilder::make_transport` picks another `volo::net::dial::MakeTransport` (for example `volo_unixsocket::UnixMakeTransport`); `Server::run` accepts any listener whose connections report peers of type `A`. A `Target::Address(A)` is a bare transport address; a `SocketAddr` is a `Target::Remote` over plain HTTP. TLS stays per request (`https` scheme) on the client and is `TlsIncoming` on the server.
 
 ### Server
 
@@ -58,8 +62,8 @@ volo-http/src/
 
 **Built-in extractors**:
 
-- From context: `Uri`, `Method`, `Address`, `HeaderMap`, `PathParams<T>`, `PathParamsMap`, `PathParamsVec`, `Query<T>`, `Extension<T>`
-- From body: `Json<T>`, `Form<T>`, `Bytes`, `String`, `Vec<u8>`, `Request<B>`, `Multipart`, `WebSocketUpgrade`
+- From context: `Uri`, `FullUri`, `Method`, `SocketAddr` (peer of a TCP server), `ClientIp`, `PathParams<T>`, `PathParamsMap`, `PathParamsVec`, `Query<T>`, `Extension<T>`, `CookieJar`, `WebSocketUpgrade`
+- From body: `Json<T>`, `Form<T>`, `Bytes`, `String`, `FastStr`, `Vec<u8>`, `MaybeInvalid<T>`, `Request<B>`, `Multipart`
 
 **Middleware**: `from_fn` wraps an async function with `(cx, req, next) -> Response` signature. `map_response` transforms responses. Apply via `.layer()` on `Router` or `MethodRouter`.
 
@@ -69,7 +73,7 @@ volo-http/src/
 
 `ClientBuilder` configures and builds a `Client` with connection pooling, timeouts, and DNS resolution. `RequestBuilder` (via `client.get()`, `.post()`, etc.) builds individual requests with headers, JSON body, etc.
 
-**Client layers**: `Timeout`, `Host`, `UserAgent`, `FailOnStatus`, `HttpProxy`
+**Client layers**: `Timeout`, `Host`, `UserAgent`, `FailOnStatus`, `FollowRedirect`, `HttpProxy`, `TargetLayer`
 
 ## Feature Flags
 
@@ -94,4 +98,5 @@ default-server = ["server", "http1", "query", "form", "json", "multipart"]
 | `ws`              | WebSocket support                             |
 | `tls` / `rustls`  | TLS via rustls                                |
 | `native-tls`      | TLS via native-tls                            |
-| `full`            | All features enabled                          |
+| `native-tls-vendored` | native-tls with vendored OpenSSL          |
+| `full`            | client, server, http1, http2, query, form, json, tls, cookie, multipart, ws |

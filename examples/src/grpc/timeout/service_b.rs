@@ -26,7 +26,6 @@ impl volo_gen::proto_gen::helloworld::Greeter for ServiceB {
 async fn main() {
     tracing_subscriber::fmt::init();
     let addr: SocketAddr = "127.0.0.1:8082".parse().unwrap();
-    let addr = volo::net::Address::from(addr);
 
     Server::new()
         .layer(TimeoutLayer::new())

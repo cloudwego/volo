@@ -6,12 +6,25 @@ use std::{
     future::Future,
     hash::Hash,
     io,
+    os::fd::{AsRawFd, RawFd},
+    pin::Pin,
     sync::{Arc, LazyLock},
+    task::{Context, Poll},
+    time::Duration,
 };
 
 use motore::service::UnaryService;
-use shmipc::session::SessionManager;
-use tokio::sync::{OnceCell, RwLock};
+use pin_project::pin_project;
+use shmipc::{
+    session::SessionManager,
+    transport::{TransportConnect, TransportStream},
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::{TcpStream, UnixStream, tcp, unix},
+    sync::{OnceCell, RwLock},
+};
+use volo::net::dial::{MakeTransport, TransportCapabilities};
 
 type SharedInitCell<V, E> = Arc<OnceCell<Result<Arc<V>, Arc<E>>>>;
 type SessionManagerCell = SharedInitCell<SessionManager<Connector>, io::Error>;
@@ -57,15 +70,15 @@ async fn remove_cell_if_same<K, V>(
     }
 }
 
-async fn get_or_try_init_shared<K, V, E, F, Fut>(
+async fn get_or_try_init_shared<E, F, Fut, K, V>(
     cells: &RwLock<HashMap<K, SharedInitCell<V, E>>>,
     key: K,
     init: F,
 ) -> Result<Arc<V>, Arc<E>>
 where
-    K: Eq + Hash + Clone,
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<V, E>>,
+    K: Eq + Hash + Clone,
 {
     let cell = get_or_insert_cell(cells, key.clone()).await;
     let result = cell
@@ -82,11 +95,17 @@ where
     result
 }
 
+/// The address of a shmipc peer.
+///
+/// On the client this is the socket the shmipc session runs over (`Tcp` or `Unix`); an accepted
+/// server-side stream reports itself as `Client(session, stream)`. It implements
+/// [`volo::net::Addr`], so it is the address type of a client that dials shmipc and of a server
+/// that listens on it; a client that also reaches plain sockets uses
+/// `volo::net::Either<Address, std::net::SocketAddr>`.
 #[derive(Clone, Debug)]
 pub enum Address {
     // The address must be loopback addr
     Tcp(std::net::SocketAddr),
-    #[cfg(target_family = "unix")]
     Unix(std::os::unix::net::SocketAddr),
     Client(usize, u32),
 }
@@ -97,7 +116,6 @@ impl From<std::net::SocketAddr> for Address {
     }
 }
 
-#[cfg(target_family = "unix")]
 impl From<std::os::unix::net::SocketAddr> for Address {
     fn from(value: std::os::unix::net::SocketAddr) -> Self {
         Self::Unix(value)
@@ -107,21 +125,45 @@ impl From<std::os::unix::net::SocketAddr> for Address {
 impl fmt::Display for Address {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Tcp(addr) => write!(f, "{addr}"),
-            #[cfg(target_family = "unix")]
+            Self::Tcp(addr) => write!(f, "shmipc: {addr}"),
             Self::Unix(addr) => {
                 #[cfg(target_os = "linux")]
                 if let Some(abs_name) = addr.as_abstract_name() {
-                    return write!(f, "{}", abs_name.escape_ascii());
+                    return write!(f, "shmipc: {}", abs_name.escape_ascii());
                 }
                 if let Some(pathname) = addr.as_pathname() {
-                    write!(f, "{}", pathname.to_string_lossy())
+                    write!(f, "shmipc: {}", pathname.to_string_lossy())
                 } else {
-                    f.write_str("(unnamed)")
+                    f.write_str("shmipc: (unnamed)")
                 }
             }
-            Self::Client(session, stream) => write!(f, "session {session}, stream {stream}"),
+            Self::Client(session, stream) => {
+                write!(f, "shmipc: session {session}, stream {stream}")
+            }
         }
+    }
+}
+
+/// What two Unix socket addresses are compared and hashed by, so that `Eq` and `Hash` cannot
+/// disagree; both are the identity `volo::net::Addr` requires (pool keys, the session cache, log
+/// fields).
+#[derive(PartialEq, Eq, Hash)]
+enum UdsIdentity<'a> {
+    #[cfg(target_os = "linux")]
+    Abstract(&'a [u8]),
+    Path(&'a std::path::Path),
+    /// Unnamed sockets cannot be told apart, and unnamed peers are never dialed.
+    Unnamed,
+}
+
+fn uds_identity(uds: &std::os::unix::net::SocketAddr) -> UdsIdentity<'_> {
+    #[cfg(target_os = "linux")]
+    if let Some(name) = uds.as_abstract_name() {
+        return UdsIdentity::Abstract(name);
+    }
+    match uds.as_pathname() {
+        Some(path) => UdsIdentity::Path(path),
+        None => UdsIdentity::Unnamed,
     }
 }
 
@@ -129,27 +171,13 @@ impl PartialEq for Address {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Tcp(self_ip), Self::Tcp(other_ip)) => self_ip == other_ip,
-            #[cfg(target_family = "unix")]
             (Self::Unix(self_uds), Self::Unix(other_uds)) => {
-                match (self_uds.as_pathname(), other_uds.as_pathname()) {
-                    (Some(self_pathname), Some(other_pathname)) => self_pathname == other_pathname,
-                    (None, None) => {
-                        // Both uds are unnamed, so they cannot be compared.
-                        //
-                        // We noticed that the `PartialEq`, `Eq` and `Hash` are only used for load
-                        // balance, and load balace can only be used for TCP connection.  So we can
-                        // treat the unnamed uds as the same.
-                        true
-                    }
-                    // named and unnamed must be different
-                    _ => false,
-                }
+                uds_identity(self_uds) == uds_identity(other_uds)
             }
             (
                 Self::Client(self_session, self_stream),
                 Self::Client(other_session, other_stream),
             ) => self_session == other_session && self_stream == other_stream,
-            #[cfg(target_family = "unix")]
             _ => false,
         }
     }
@@ -158,26 +186,18 @@ impl PartialEq for Address {
 impl Eq for Address {}
 
 impl Hash for Address {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+    fn hash<H>(&self, state: &mut H)
+    where
+        H: std::hash::Hasher,
+    {
         match self {
             Self::Tcp(ip) => {
                 state.write_u8(0);
                 Hash::hash(ip, state);
             }
-            #[cfg(target_family = "unix")]
             Self::Unix(uds) => {
-                #[cfg(target_os = "linux")]
-                if let Some(abs_name) = uds.as_abstract_name() {
-                    state.write_u8(1);
-                    Hash::hash(abs_name, state);
-                    return;
-                }
-                if let Some(pathname) = uds.as_pathname() {
-                    state.write_u8(2);
-                    Hash::hash(pathname, state);
-                } else {
-                    state.write_u8(3);
-                }
+                state.write_u8(1);
+                Hash::hash(&uds_identity(uds), state);
             }
             Self::Client(session_id, stream_id) => {
                 state.write_u8(4);
@@ -188,46 +208,128 @@ impl Hash for Address {
     }
 }
 
-impl std::os::fd::AsRawFd for crate::net::conn::Conn {
-    fn as_raw_fd(&self) -> std::os::unix::prelude::RawFd {
-        match &self.stream {
-            crate::net::conn::ConnStream::Tcp(addr) => addr.as_raw_fd(),
-            #[cfg(target_family = "unix")]
-            crate::net::conn::ConnStream::Unix(addr) => addr.as_raw_fd(),
-            _ => panic!("only tcp and unix conn have raw fd"),
+/// The socket a shmipc session runs over.
+pub(crate) enum Backend {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+impl AsRawFd for Backend {
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            Self::Tcp(stream) => stream.as_raw_fd(),
+            Self::Unix(stream) => stream.as_raw_fd(),
         }
     }
 }
 
-impl shmipc::transport::TransportStream for crate::net::conn::Conn {
-    type ReadHalf = crate::net::conn::OwnedReadHalf;
-    type WriteHalf = crate::net::conn::OwnedWriteHalf;
+#[pin_project(project = BackendReadHalfProj)]
+pub(crate) enum BackendReadHalf {
+    Tcp(#[pin] tcp::OwnedReadHalf),
+    Unix(#[pin] unix::OwnedReadHalf),
+}
+
+#[pin_project(project = BackendWriteHalfProj)]
+pub(crate) enum BackendWriteHalf {
+    Tcp(#[pin] tcp::OwnedWriteHalf),
+    Unix(#[pin] unix::OwnedWriteHalf),
+}
+
+impl AsyncRead for BackendReadHalf {
+    #[inline]
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.project() {
+            BackendReadHalfProj::Tcp(half) => half.poll_read(cx, buf),
+            BackendReadHalfProj::Unix(half) => half.poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for BackendWriteHalf {
+    #[inline]
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.project() {
+            BackendWriteHalfProj::Tcp(half) => half.poll_write(cx, buf),
+            BackendWriteHalfProj::Unix(half) => half.poll_write(cx, buf),
+        }
+    }
+
+    #[inline]
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.project() {
+            BackendWriteHalfProj::Tcp(half) => half.poll_flush(cx),
+            BackendWriteHalfProj::Unix(half) => half.poll_flush(cx),
+        }
+    }
+
+    #[inline]
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.project() {
+            BackendWriteHalfProj::Tcp(half) => half.poll_shutdown(cx),
+            BackendWriteHalfProj::Unix(half) => half.poll_shutdown(cx),
+        }
+    }
+
+    #[inline]
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match self.project() {
+            BackendWriteHalfProj::Tcp(half) => half.poll_write_vectored(cx, bufs),
+            BackendWriteHalfProj::Unix(half) => half.poll_write_vectored(cx, bufs),
+        }
+    }
+
+    #[inline]
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Tcp(half) => half.is_write_vectored(),
+            Self::Unix(half) => half.is_write_vectored(),
+        }
+    }
+}
+
+impl TransportStream for Backend {
+    type ReadHalf = BackendReadHalf;
+    type WriteHalf = BackendWriteHalf;
 
     fn into_split(self) -> (Self::ReadHalf, Self::WriteHalf) {
-        match &self.stream {
-            crate::net::conn::ConnStream::Tcp(_) => {}
-            crate::net::conn::ConnStream::Unix(_) => {}
-            _ => panic!("only tcp and unix conn can be used as backend of shmipc"),
+        match self {
+            Self::Tcp(stream) => {
+                let (rh, wh) = stream.into_split();
+                (BackendReadHalf::Tcp(rh), BackendWriteHalf::Tcp(wh))
+            }
+            Self::Unix(stream) => {
+                let (rh, wh) = stream.into_split();
+                (BackendReadHalf::Unix(rh), BackendWriteHalf::Unix(wh))
+            }
         }
-
-        self.stream.into_split()
     }
 }
 
 pub(crate) struct Connector;
 
-impl shmipc::transport::TransportConnect for Connector {
-    type Stream = crate::net::conn::Conn;
+impl TransportConnect for Connector {
     type Address = Address;
+    type Stream = Backend;
 
     async fn connect(&self, addr: Self::Address) -> io::Result<Self::Stream> {
-        match &addr {
+        match addr {
             Address::Tcp(addr) => {
-                crate::net::dial::make_tcp_connection(&Default::default(), addr.to_owned())
-                    .await
-                    .map(crate::net::conn::Conn::from)
+                let stream = TcpStream::connect(addr).await?;
+                stream.set_nodelay(true)?;
+                Ok(Backend::Tcp(stream))
             }
-            #[cfg(target_family = "unix")]
             Address::Unix(addr) => {
                 let Some(path) = addr.as_pathname() else {
                     return Err(io::Error::new(
@@ -235,11 +337,9 @@ impl shmipc::transport::TransportConnect for Connector {
                         "cannot connect to unnamed socket",
                     ));
                 };
-                tokio::net::UnixStream::connect(path)
-                    .await
-                    .map(crate::net::conn::Conn::from)
+                UnixStream::connect(path).await.map(Backend::Unix)
             }
-            _ => Err(io::Error::new(
+            Address::Client(_, _) => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "only tcp and unix address can be used as backend of shmipc",
             )),
@@ -247,6 +347,12 @@ impl shmipc::transport::TransportConnect for Connector {
     }
 }
 
+/// Dials shmipc addresses.
+///
+/// As a [`UnaryService`] it takes a shmipc [`Address`] and returns a [`Stream`](super::Stream)
+/// from the per-address `SessionManager`, which pools streams itself. As a [`MakeTransport`] its
+/// address type is [`Address`]; compose it with another maker through
+/// [`volo::net::dial::EitherMakeTransport`] to also reach plain sockets.
 #[derive(Debug, Default, Clone)]
 pub struct ShmipcMakeTransport;
 
@@ -279,6 +385,34 @@ impl UnaryService<Address> for ShmipcMakeTransport {
         .map_err(|err| io::Error::new(err.kind(), err.to_string()))?;
 
         sm.get_stream().map(super::Stream::new).map_err(Into::into)
+    }
+}
+
+impl MakeTransport for ShmipcMakeTransport {
+    type Address = Address;
+    type Conn = super::Stream;
+    type ReadHalf = super::ReadHalf;
+    type WriteHalf = super::WriteHalf;
+
+    async fn make_connection(&self, addr: Address) -> io::Result<super::Stream> {
+        self.call(addr).await
+    }
+
+    // Session sockets are owned by the shmipc `SessionManager`; the timeouts of the protocol
+    // layer do not apply to them.
+    fn set_connect_timeout(&mut self, _timeout: Option<Duration>) {}
+
+    fn set_read_timeout(&mut self, _timeout: Option<Duration>) {}
+
+    fn set_write_timeout(&mut self, _timeout: Option<Duration>) {}
+
+    #[inline]
+    fn capabilities(&self, _addr: &Address) -> TransportCapabilities {
+        // The `SessionManager` pools streams itself, and a stream carries one request at a time.
+        TransportCapabilities {
+            manages_own_pool: true,
+            supports_multiplex: false,
+        }
     }
 }
 
@@ -394,5 +528,65 @@ mod tests {
         assert_eq!(*value, 42);
         assert_eq!(initializations.load(Ordering::Relaxed), 2);
         assert_eq!(cells.read().await.len(), 1);
+    }
+
+    /// The shmipc address is a volo address type in its own right, and keeps its identity when
+    /// composed with the built-in one.
+    #[test]
+    fn shmipc_address_is_an_addr() {
+        fn assert_addr<A>()
+        where
+            A: volo::net::Addr,
+        {
+        }
+        assert_addr::<Address>();
+        assert_addr::<volo::net::Either<Address, std::net::SocketAddr>>();
+
+        let shmipc_addr = Address::Tcp("127.0.0.1:8000".parse().unwrap());
+        assert_eq!(shmipc_addr, Address::Tcp("127.0.0.1:8000".parse().unwrap()));
+        assert_eq!(shmipc_addr.to_string(), "shmipc: 127.0.0.1:8000");
+
+        let composed: volo::net::Either<Address, std::net::SocketAddr> =
+            volo::net::Either::Left(shmipc_addr.clone());
+        let plain: volo::net::Either<Address, std::net::SocketAddr> = "127.0.0.1:8000"
+            .parse::<std::net::SocketAddr>()
+            .unwrap()
+            .into();
+        assert_ne!(
+            composed, plain,
+            "the same socket address is a different peer per transport"
+        );
+        assert_eq!(composed.to_string(), "shmipc: 127.0.0.1:8000");
+        assert_eq!(plain.to_string(), "127.0.0.1:8000");
+    }
+
+    /// Linux abstract names are addresses of their own: distinct names are distinct keys.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn abstract_unix_names_are_distinct_addresses() {
+        use std::collections::HashSet;
+
+        let uds = |name: &[u8]| {
+            Address::Unix(std::os::unix::net::SocketAddr::from_abstract_name(name).unwrap())
+        };
+        let a = uds(b"volo-a");
+        assert_eq!(a, uds(b"volo-a"));
+        assert_ne!(a, uds(b"volo-b"));
+        let keys: HashSet<Address> = [a, uds(b"volo-a"), uds(b"volo-b")].into_iter().collect();
+        assert_eq!(keys.len(), 2);
+    }
+
+    /// The single-address contract: the maker connects to exactly the address it is given and
+    /// surfaces the error instead of falling back elsewhere.
+    #[tokio::test]
+    async fn make_transport_failure_is_reported() {
+        let addr = Address::Tcp("127.0.0.1:1".parse().unwrap());
+        let maker = ShmipcMakeTransport::new();
+        assert!(maker.capabilities(&addr).manages_own_pool);
+        assert!(!maker.capabilities(&addr).supports_multiplex);
+        assert!(
+            maker.make_transport(addr).await.is_err(),
+            "connecting to an unreachable shmipc must fail"
+        );
     }
 }

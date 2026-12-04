@@ -3,17 +3,13 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use http::{method::Method, request::Request};
-use volo::net::Address;
 
 #[cfg(all(feature = "client", feature = "server"))]
 pub use self::convert_service::{ConvertService, client_cx_to_server_cx};
 
 /// Create a simple address, the address is `127.0.0.1:8000`.
-pub fn mock_address() -> Address {
-    Address::Ip(SocketAddr::new(
-        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
-        8000,
-    ))
+pub fn mock_address() -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8000)
 }
 
 /// Create a simple [`Request`] with only [`Method`], [`Uri`] and [`Body`].
@@ -81,7 +77,7 @@ mod convert_service {
     fn endpoint_clone(ep: &Endpoint) -> Endpoint {
         Endpoint {
             service_name: ep.service_name.clone(),
-            address: ep.address.clone(),
+            address: ep.address,
             faststr_tags: Default::default(),
             tags: Default::default(),
         }
