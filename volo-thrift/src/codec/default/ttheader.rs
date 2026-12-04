@@ -751,10 +751,10 @@ pub(crate) fn encode_size<Cx: ThriftContext>(cx: &mut Cx) -> Result<usize, Thrif
     }))
 }
 
-pub(crate) fn decode<Cx>(cx: &mut Cx, src: &mut Bytes) -> Result<(), ThriftException>
-where
-    Cx: ThriftContext,
-{
+pub(crate) fn decode<Cx: ThriftContext>(
+    cx: &mut Cx,
+    src: &mut Bytes,
+) -> Result<(), ThriftException> {
     metainfo::METAINFO.with(|metainfo| {
             let metainfo = &mut *metainfo.borrow_mut();
             let _magic = src.get_u16();

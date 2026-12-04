@@ -168,11 +168,7 @@ impl Expiration {
     }
 }
 
-impl<K, T> Pool<K, T>
-where
-    K: Key,
-    T: Poolable + Send + 'static,
-{
+impl<K: Key, T: Poolable + Send + 'static> Pool<K, T> {
     #[allow(dead_code)]
     pub fn new(cfg: Option<Config>) -> Self {
         let cfg = cfg.unwrap_or_default();

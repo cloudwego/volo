@@ -24,7 +24,7 @@ use crate::{
 };
 
 #[allow(clippy::too_many_arguments)]
-pub async fn serve<A, D, E, H, Req, Resp, SP, Svc>(
+pub async fn serve<Svc, Req, Resp, E, D, SP, A, H>(
     mut encoder: E,
     mut decoder: D,
     handle: H,
@@ -35,15 +35,15 @@ pub async fn serve<A, D, E, H, Req, Resp, SP, Svc>(
     peer_addr: Option<A>,
     span_provider: SP,
 ) where
-    A: Addr,
-    D: Decoder,
-    E: Encoder,
-    H: ConnHandle,
-    Req: EntryMessage,
-    Resp: EntryMessage,
-    SP: SpanProvider,
     Svc: Service<ServerContext<A>, Req, Response = Resp>,
     Svc::Error: Into<ServerError>,
+    Req: EntryMessage,
+    Resp: EntryMessage,
+    E: Encoder,
+    D: Decoder,
+    SP: SpanProvider,
+    A: Addr,
+    H: ConnHandle,
 {
     tokio::pin!(notified);
 

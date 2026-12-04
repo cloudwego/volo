@@ -434,8 +434,8 @@ where
         predicate: P,
     ) -> ClientBuilder<IL, Stack<OL, layer::FollowRedirect<P>>, C, LB, MkT>
     where
-        MkT: MakeTransport,
         P: layer::RedirectPredicate<MkT::Address>,
+        MkT: MakeTransport,
     {
         self.layer_outer_front(layer::FollowRedirect::new(max_redirects).when(predicate))
     }
@@ -669,10 +669,6 @@ where
     /// [`DnsResolver`]: crate::client::dns::DnsResolver
     pub fn build<InnerReqBody, OuterReqBody, RespBody>(mut self) -> Result<C::Target>
     where
-        InnerReqBody: Send,
-        OuterReqBody: Send + 'static,
-        RespBody: Send,
-        C: MkClient<Client<OuterReqBody, RespBody, MkT::Address>>,
         IL: Layer<ClientTransport<InnerReqBody, MkT>>,
         IL::Service: Send + Sync + 'static,
         LB: MkLbLayer<MkT::Address>,
@@ -688,6 +684,10 @@ where
             > + Send
             + Sync
             + 'static,
+        C: MkClient<Client<OuterReqBody, RespBody, MkT::Address>>,
+        InnerReqBody: Send,
+        OuterReqBody: Send + 'static,
+        RespBody: Send,
     {
         let timeout_layer = Timeout;
         let host_layer = self.host_mode.clone();
@@ -711,10 +711,6 @@ where
         self,
     ) -> Result<C::Target>
     where
-        InnerReqBody: Send,
-        OuterReqBody: Send + 'static,
-        RespBody: Send,
-        C: MkClient<Client<OuterReqBody, RespBody, MkT::Address>>,
         IL: Layer<ClientTransport<InnerReqBody, MkT>>,
         IL::Service: Send + Sync + 'static,
         LB: MkLbLayer<MkT::Address>,
@@ -730,6 +726,10 @@ where
             > + Send
             + Sync
             + 'static,
+        C: MkClient<Client<OuterReqBody, RespBody, MkT::Address>>,
+        InnerReqBody: Send,
+        OuterReqBody: Send + 'static,
+        RespBody: Send,
     {
         self.status?;
 

@@ -213,8 +213,8 @@ macro_rules! impl_method_register_for_builder {
         #[doc = concat!("Route `", stringify!($method) ,"` requests to the given handler.")]
         pub fn $method<H, T>(mut self, handler: H) -> Self
         where
-            B: Send,
             for<'a> H: Handler<T, B, E, A> + Clone + Send + Sync + 'a,
+            B: Send,
             T: 'static,
         {
             self.$method = MethodEndpoint::from_handler(handler);
@@ -284,10 +284,10 @@ macro_rules! impl_method_register {
         #[doc = concat!("Route `", stringify!($method) ,"` requests to the given handler.")]
         pub fn $method<H, T, B, E, A: Addr>(handler: H) -> MethodRouter<B, E, A>
         where
-            B: Send + 'static,
-            E: IntoResponse + 'static,
             for<'a> H: Handler<T, B, E, A> + Clone + Send + Sync + 'a,
             T: 'static,
+            B: Send + 'static,
+            E: IntoResponse + 'static,
         {
             MethodRouter {
                 $method: MethodEndpoint::from_handler(handler),
@@ -299,13 +299,13 @@ macro_rules! impl_method_register {
         #[doc = concat!("Route `", stringify!($method) ,"` requests to the given service.")]
         pub fn [<$method _service>]<S, B, E, A: Addr>(service: S) -> MethodRouter<B, E, A>
         where
-            B: Send + 'static,
-            E: IntoResponse + 'static,
             for<'a> S: Service<ServerContext<A>, Request<B>, Error = E>
                 + Send
                 + Sync
                 + 'a,
             S::Response: IntoResponse,
+            B: Send + 'static,
+            E: IntoResponse + 'static,
         {
             MethodRouter {
                 $method: MethodEndpoint::from_service(service),
@@ -380,7 +380,7 @@ where
         ))
     }
 
-    fn map<B2, E2, F>(self, f: F) -> MethodEndpoint<B2, E2, A>
+    fn map<F, B2, E2>(self, f: F) -> MethodEndpoint<B2, E2, A>
     where
         F: FnOnce(Route<B, E, A>) -> Route<B2, E2, A> + Clone + 'static,
     {

@@ -159,6 +159,7 @@ where
     MkC: MakeCodec<MkT::ReadHalf, MkT::WriteHalf> + Sync,
 {
     type Response = Option<ThriftMessage<Resp>>;
+
     type Error = ClientError;
 
     async fn call(

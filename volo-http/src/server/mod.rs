@@ -304,17 +304,17 @@ impl<S, L, SP> Server<S, L, SP> {
     /// [`EitherIncoming`](volo::net::EitherIncoming).
     pub async fn run<MI, B, A>(self, mk_incoming: MI) -> Result<(), BoxError>
     where
+        S: Service<ServerContext<A>, Request<B>> + Send + Sync + 'static,
+        S::Response: IntoResponse,
+        S::Error: IntoResponse,
+        L: Layer<S> + Send + Sync + 'static,
+        L::Service: Service<ServerContext<A>, Request, Error = Infallible> + Send + Sync + 'static,
+        <L::Service as Service<ServerContext<A>, Request>>::Response: IntoResponse,
+        SP: SpanProvider + Clone + Send + Sync + Unpin + 'static,
         MI: MakeIncoming,
         MI::Incoming:
             Incoming<Conn: Connection<Address = A> + AsyncRead + AsyncWrite + Unpin + Sync>,
         A: Addr,
-        L: Layer<S> + Send + Sync + 'static,
-        L::Service: Service<ServerContext<A>, Request, Error = Infallible> + Send + Sync + 'static,
-        <L::Service as Service<ServerContext<A>, Request>>::Response: IntoResponse,
-        S: Service<ServerContext<A>, Request<B>> + Send + Sync + 'static,
-        S::Response: IntoResponse,
-        S::Error: IntoResponse,
-        SP: SpanProvider + Clone + Send + Sync + Unpin + 'static,
     {
         let server = Arc::new(self.server);
         let service = Arc::new(self.layer.layer(self.service));
@@ -425,7 +425,7 @@ impl<S, L, SP> Server<S, L, SP> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn serve<A, I, S, SP>(
+async fn serve<I, S, SP, A>(
     server: Arc<auto::Builder<TokioExecutor>>,
     mut incoming: I,
     service: S,
@@ -435,13 +435,13 @@ async fn serve<A, I, S, SP>(
     exit_notify: Arc<Notify>,
     span_provider: SP,
 ) where
-    A: Addr,
     I: Incoming,
     I::Conn: Connection<Address = A> + AsyncRead + AsyncWrite + Unpin,
     S: Service<ServerContext<A>, Request> + Clone + Unpin + Send + Sync + 'static,
     S::Response: IntoResponse,
     S::Error: IntoResponse,
     SP: SpanProvider + Clone + Send + Sync + Unpin + 'static,
+    A: Addr,
 {
     loop {
         if *exit_flag.read() {

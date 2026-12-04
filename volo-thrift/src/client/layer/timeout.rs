@@ -19,6 +19,7 @@ where
     A: Addr,
 {
     type Response = S::Response;
+
     type Error = S::Error;
 
     async fn call(

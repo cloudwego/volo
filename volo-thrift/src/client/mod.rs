@@ -477,10 +477,7 @@ where
     /// If the address is set, the call will be sent to the address directly.
     ///
     /// The client will skip the discovery and loadbalance Service if this is set.
-    pub fn address<A>(mut self, target: A) -> Self
-    where
-        A: Into<MkT::Address>,
-    {
+    pub fn address<A: Into<MkT::Address>>(mut self, target: A) -> Self {
         self.address = Some(target.into());
         self
     }
@@ -738,6 +735,7 @@ where
     MkC: MakeCodec<MkT::ReadHalf, MkT::WriteHalf> + Sync,
 {
     type Response = Option<Resp>;
+
     type Error = ClientError;
 
     async fn call(
@@ -763,21 +761,6 @@ where
 
 impl<IL, OL, C, Req, Resp, MkT, MkC, LB> ClientBuilder<IL, OL, C, Req, Resp, MkT, MkC, LB>
 where
-    IL: Layer<MessageService<Resp, MkT, MkC>>,
-    IL::Service: Service<ClientContext<MkT::Address>, Req, Response = Option<Resp>>
-        + Sync
-        + Clone
-        + Send
-        + 'static,
-    <IL::Service as Service<ClientContext<MkT::Address>, Req>>::Error: Send + Into<ClientError>,
-    OL: Layer<BoxCloneService<ClientContext<MkT::Address>, Req, Option<Resp>, ClientError>>,
-    OL::Service: Service<ClientContext<MkT::Address>, Req, Response = Option<Resp>>
-        + 'static
-        + Send
-        + Clone
-        + Sync,
-    <OL::Service as Service<ClientContext<MkT::Address>, Req>>::Error:
-        Send + Sync + Into<ClientError>,
     C: volo::client::MkClient<
             Client<
                 BoxCloneService<
@@ -789,10 +772,6 @@ where
                 MkT::Address,
             >,
         >,
-    Req: EntryMessage + Send + 'static + Sync + Clone,
-    Resp: EntryMessage + Send + 'static,
-    MkT: MakeTransport,
-    MkC: MakeCodec<MkT::ReadHalf, MkT::WriteHalf> + Sync,
     LB: MkLbLayer<MkT::Address>,
     LB::Layer: Layer<IL::Service>,
     <LB::Layer as Layer<IL::Service>>::Service: Service<ClientContext<MkT::Address>, Req, Response = Option<Resp>, Error = ClientError>
@@ -800,6 +779,25 @@ where
         + Send
         + Clone
         + Sync,
+    Req: EntryMessage + Send + 'static + Sync + Clone,
+    Resp: EntryMessage + Send + 'static,
+    IL: Layer<MessageService<Resp, MkT, MkC>>,
+    IL::Service: Service<ClientContext<MkT::Address>, Req, Response = Option<Resp>>
+        + Sync
+        + Clone
+        + Send
+        + 'static,
+    <IL::Service as Service<ClientContext<MkT::Address>, Req>>::Error: Send + Into<ClientError>,
+    MkT: MakeTransport,
+    MkC: MakeCodec<MkT::ReadHalf, MkT::WriteHalf> + Sync,
+    OL: Layer<BoxCloneService<ClientContext<MkT::Address>, Req, Option<Resp>, ClientError>>,
+    OL::Service: Service<ClientContext<MkT::Address>, Req, Response = Option<Resp>>
+        + 'static
+        + Send
+        + Clone
+        + Sync,
+    <OL::Service as Service<ClientContext<MkT::Address>, Req>>::Error:
+        Send + Sync + Into<ClientError>,
 {
     /// Build volo client.
     pub fn build(mut self) -> C::Target {
@@ -998,7 +996,10 @@ macro_rules! impl_client {
                     Error = crate::ClientError,
                 > + Sync
                 + Send
-                + 'static, Req: Send + 'static, Res: 'static, A: volo::net::Addr,
+                + 'static,
+            Req: Send + 'static,
+            Res: 'static,
+            A: volo::net::Addr,
         {
             type Response = S::Response;
             type Error = S::Error;
@@ -1022,7 +1023,10 @@ macro_rules! impl_client {
                     Error = crate::ClientError,
                 > + Sync
                 + Send
-                + 'static, Req: Send + 'static, Res: 'static, A: volo::net::Addr,
+                + 'static,
+            Req: Send + 'static,
+            Res: 'static,
+            A: volo::net::Addr,
         {
             type Response = S::Response;
             type Error = S::Error;

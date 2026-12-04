@@ -36,11 +36,7 @@ pub(crate) enum AcquiredTransport<K: Key, T: Poolable> {
     Pooled(Pooled<K, T>),
 }
 
-impl<K, T> AcquiredTransport<K, T>
-where
-    K: Key,
-    T: Poolable,
-{
+impl<K: Key, T: Poolable> AcquiredTransport<K, T> {
     /// Shared access for protocols whose `send` takes `&self` (multiplex), and for the pingpong
     /// connection-handle lifecycle path.
     pub(crate) fn transport(&self) -> &T {

@@ -32,11 +32,11 @@ where
     D: Decoder,
     H: ConnHandle,
 {
-    pub fn new<MkC, R, W>(read_half: R, write_half: W, make_codec: MkC) -> Self
+    pub fn new<R, W, MkC>(read_half: R, write_half: W, make_codec: MkC) -> Self
     where
-        MkC: MakeCodec<R, W, Decoder = D, Encoder = E>,
         R: AsyncRead + AsyncExt<Handle = H> + Send + Sync + Unpin + 'static,
         W: AsyncWrite + Send + Sync + Unpin + 'static,
+        MkC: MakeCodec<R, W, Decoder = D, Encoder = E>,
     {
         let id = TRANSPORT_ID_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let handle = read_half.handle();
@@ -68,16 +68,16 @@ where
     D: Decoder,
     H: ConnHandle,
 {
-    pub async fn send<A, Req, Resp>(
+    pub async fn send<Req, Resp, A>(
         &mut self,
         cx: &mut ClientContext<A>,
         msg: ThriftMessage<Req>,
         oneway: bool,
     ) -> Result<Option<ThriftMessage<Resp>>, ClientError>
     where
-        A: Addr,
         Req: EntryMessage,
         Resp: EntryMessage,
+        A: Addr,
     {
         self.write_half.send(cx, msg).await?;
         if oneway {
@@ -102,13 +102,13 @@ impl<D> ReadHalf<D>
 where
     D: Decoder,
 {
-    pub async fn try_next<A, T>(
+    pub async fn try_next<T, A>(
         &mut self,
         cx: &mut ClientContext<A>,
     ) -> Result<Option<ThriftMessage<T>>, ClientError>
     where
-        A: Addr,
         T: EntryMessage,
+        A: Addr,
     {
         let thrift_msg = self.decoder.decode(cx).await.map_err(|e| {
             let mut e = e;

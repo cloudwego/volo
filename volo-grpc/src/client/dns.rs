@@ -125,8 +125,8 @@ where
     A: Addr + From<SocketAddr>,
 {
     type Address = A;
-    type Error = LoadBalanceError;
     type Key = FastStr;
+    type Error = LoadBalanceError;
 
     async fn discover<'s>(
         &'s self,

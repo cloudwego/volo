@@ -309,12 +309,16 @@ mod tests {
     //! The connection pool and the transport over it, against real HTTP/2 servers.
 
     use std::{
+        fmt,
+        hash::{DefaultHasher, Hash, Hasher},
         io,
         net::SocketAddr,
+        pin::Pin,
         sync::{
             Arc,
             atomic::{AtomicBool, AtomicUsize, Ordering},
         },
+        task::{Context, Poll},
         time::Duration,
     };
 
@@ -327,16 +331,16 @@ mod tests {
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use motore::Service;
     use tokio::{
-        io::{AsyncRead, AsyncWrite},
+        io::{AsyncRead, AsyncWrite, ReadBuf},
         net::{
             TcpListener,
             tcp::{OwnedReadHalf, OwnedWriteHalf},
         },
-        sync::watch,
+        sync::{Notify, Semaphore, watch},
     };
     use volo::net::{
         Either,
-        conn::Conn,
+        conn::{Conn, Connection},
         dial::{DefaultMakeTransport, EitherMakeTransport, MakeTransport},
     };
 
@@ -509,6 +513,138 @@ mod tests {
         }
     }
 
+    /// Dials over TCP once `gate` lets it, and counts its dials.
+    #[derive(Clone)]
+    struct Gated {
+        inner: DefaultMakeTransport,
+        dials: Arc<AtomicUsize>,
+        /// Notified when a dial starts.
+        entered: Arc<Notify>,
+        gate: Arc<Semaphore>,
+    }
+
+    impl MakeTransport for Gated {
+        type Address = SocketAddr;
+        type Conn = Conn;
+        type ReadHalf = OwnedReadHalf;
+        type WriteHalf = OwnedWriteHalf;
+
+        async fn make_connection(&self, addr: SocketAddr) -> io::Result<Conn> {
+            self.dials.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_one();
+            drop(self.gate.acquire().await.unwrap());
+            self.inner.make_connection(addr).await
+        }
+
+        fn set_connect_timeout(&mut self, timeout: Option<Duration>) {
+            self.inner.set_connect_timeout(timeout);
+        }
+
+        fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+            self.inner.set_read_timeout(timeout);
+        }
+
+        fn set_write_timeout(&mut self, timeout: Option<Duration>) {
+            self.inner.set_write_timeout(timeout);
+        }
+    }
+
+    /// A socket address with a route tag that only `Eq` sees: two values with the same socket
+    /// address print alike and hash alike, yet are different addresses.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct RouteAddr {
+        route: u8,
+        addr: SocketAddr,
+    }
+
+    impl Hash for RouteAddr {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.addr.hash(state);
+        }
+    }
+
+    impl fmt::Display for RouteAddr {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.addr.fmt(f)
+        }
+    }
+
+    /// A TCP connection whose peer is a [`RouteAddr`].
+    struct RoutedConn {
+        inner: Conn,
+        addr: RouteAddr,
+    }
+
+    impl AsyncRead for RoutedConn {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for RoutedConn {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        }
+    }
+
+    impl Connection for RoutedConn {
+        type Address = RouteAddr;
+        type ReadHalf = OwnedReadHalf;
+        type WriteHalf = OwnedWriteHalf;
+
+        fn peer_addr(&self) -> Option<RouteAddr> {
+            Some(self.addr.clone())
+        }
+
+        fn into_split(self) -> (OwnedReadHalf, OwnedWriteHalf) {
+            Connection::into_split(self.inner)
+        }
+    }
+
+    /// Dials the socket address inside a [`RouteAddr`] over TCP.
+    #[derive(Clone)]
+    struct Routes(DefaultMakeTransport);
+
+    impl MakeTransport for Routes {
+        type Address = RouteAddr;
+        type Conn = RoutedConn;
+        type ReadHalf = OwnedReadHalf;
+        type WriteHalf = OwnedWriteHalf;
+
+        async fn make_connection(&self, addr: RouteAddr) -> io::Result<RoutedConn> {
+            let inner = self.0.make_connection(addr.addr).await?;
+            Ok(RoutedConn { inner, addr })
+        }
+
+        fn set_connect_timeout(&mut self, timeout: Option<Duration>) {
+            self.0.set_connect_timeout(timeout);
+        }
+
+        fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+            self.0.set_read_timeout(timeout);
+        }
+
+        fn set_write_timeout(&mut self, timeout: Option<Duration>) {
+            self.0.set_write_timeout(timeout);
+        }
+    }
+
     /// A message without bytes: it sends an empty body and accepts any body in return.
     struct Nothing;
 
@@ -572,6 +708,12 @@ mod tests {
             .unwrap()
             .to_str()
             .unwrap()
+    }
+
+    fn hash_of<T: Hash>(value: &T) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        value.hash(&mut hasher);
+        hasher.finish()
     }
 
     async fn wait_until(mut done: impl FnMut() -> bool) {
@@ -785,5 +927,69 @@ mod tests {
 
         assert_eq!(served_by(&resp), "a");
         assert_eq!(server.connections(), 2);
+    }
+
+    /// Only `Eq` tells the two addresses apart; `Display` and `Hash` cannot, so the pool must
+    /// not fold them into one connection.
+    #[tokio::test]
+    async fn addresses_that_differ_only_by_eq_get_connections_of_their_own() {
+        let server = TestServer::start("a").await;
+        let pool = pool(Routes(DefaultMakeTransport::new()));
+        let one = RouteAddr {
+            route: 1,
+            addr: server.addr,
+        };
+        let two = RouteAddr {
+            route: 2,
+            addr: server.addr,
+        };
+        assert_eq!(one.to_string(), two.to_string());
+        assert_eq!(hash_of(&one), hash_of(&two));
+        assert_ne!(one, two);
+
+        let mut over_one = pool.checkout(one.clone()).await.unwrap();
+        let mut over_two = pool.checkout(two).await.unwrap();
+        ping(&mut over_one).await;
+        ping(&mut over_two).await;
+
+        assert!(!over_one.reused);
+        assert!(!over_two.reused);
+        assert_ne!(over_one.generation, over_two.generation);
+        assert_eq!(server.connections(), 2);
+        assert!(pool.checkout(one).await.unwrap().reused);
+    }
+
+    /// A caller that gives up while its dial is in flight leaves the dial running for the
+    /// callers that come after it: they share that one connection and nobody dials again.
+    #[tokio::test]
+    async fn a_dial_outlives_the_caller_that_started_it() {
+        let server = TestServer::start("a").await;
+        let addr = server.addr;
+        let gated = Gated {
+            inner: DefaultMakeTransport::new(),
+            dials: Arc::new(AtomicUsize::new(0)),
+            entered: Arc::new(Notify::new()),
+            gate: Arc::new(Semaphore::new(0)),
+        };
+        let pool = Arc::new(pool(gated.clone()));
+
+        let first = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move { pool.checkout(addr).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), gated.entered.notified())
+            .await
+            .expect("the first checkout never started its dial");
+        first.abort();
+        assert!(matches!(first.await, Err(err) if err.is_cancelled()));
+        gated.gate.add_permits(1);
+
+        let mut checkouts = futures::future::join_all((0..8).map(|_| pool.checkout(addr))).await;
+        for checkout in &mut checkouts {
+            ping(checkout.as_mut().unwrap()).await;
+        }
+
+        assert_eq!(gated.dials.load(Ordering::SeqCst), 1);
+        assert_eq!(server.connections(), 1);
     }
 }

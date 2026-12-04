@@ -21,7 +21,7 @@ use crate::{
 
 const CHANNEL_SIZE: usize = 1024;
 
-pub async fn serve<A, D, E, Req, Resp, Svc>(
+pub async fn serve<Svc, Req, Resp, E, D, A>(
     mut encoder: E,
     mut decoder: D,
     notified: Notified<'_>,
@@ -30,13 +30,13 @@ pub async fn serve<A, D, E, Req, Resp, Svc>(
     stat_tracer: Arc<[crate::server::TraceFn<A>]>,
     peer_addr: Option<A>,
 ) where
-    A: Addr,
-    D: Decoder,
-    E: Encoder,
-    Req: EntryMessage + 'static,
-    Resp: EntryMessage + 'static,
     Svc: Service<ServerContext<A>, Req, Response = Resp> + Send + Clone + 'static + Sync,
     Svc::Error: Into<ServerError> + Send,
+    Req: EntryMessage + 'static,
+    Resp: EntryMessage + 'static,
+    E: Encoder,
+    D: Decoder,
+    A: Addr,
 {
     tokio::pin!(notified);
 

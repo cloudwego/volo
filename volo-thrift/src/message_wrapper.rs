@@ -1,5 +1,5 @@
 use pilota::thrift::{ApplicationException, Message, TAsyncInputProtocol, ThriftException};
-use volo::FastStr;
+use volo::{FastStr, net::Addr};
 
 use crate::{
     EntryMessage,
@@ -55,7 +55,7 @@ impl<M> ThriftMessage<M> {
     #[inline]
     pub fn mk_client_msg<A>(cx: &ClientContext<A>, msg: M) -> Self
     where
-        A: volo::net::Addr,
+        A: Addr,
     {
         let meta = MessageMeta {
             msg_type: cx.message_type,
@@ -72,7 +72,7 @@ impl<M> ThriftMessage<M> {
     #[inline]
     pub fn mk_server_resp<A>(cx: &ServerContext<A>, msg: Result<M, ApplicationException>) -> Self
     where
-        A: volo::net::Addr,
+        A: Addr,
     {
         let meta = MessageMeta {
             msg_type: match msg {

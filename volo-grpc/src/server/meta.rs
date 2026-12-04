@@ -60,7 +60,9 @@ where
     A: Addr,
 {
     type Response = hyper::Response<BoxBody>;
+
     type Error = Status;
+
     type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
 
     fn poll_ready(&mut self, _: &mut std::task::Context<'_>) -> Poll<Result<(), Self::Error>> {
