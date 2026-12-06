@@ -1054,6 +1054,7 @@ mod tests {
                     cx.rpc_info_mut().callee_mut().address = address.clone();
                     cx.rpc_info_mut().config_mut().set_rpc_timeout(rpc_timeout);
                     cx.rpc_info_mut().config_mut().set_connect_timeout(connect_timeout);
+                    cx.rpc_info_mut().config_mut().set_unsafe_codec(Some(cfg!(feature = "unsafe-codec")));
                     let msg = ThriftMessage::mk_client_msg(&cx, Bytes::from_static(&[0]));
                     let (real_size, malloc_size) = encoder.size(&mut cx, &msg).unwrap();
                     let mut linked = LinkedBytes::new();

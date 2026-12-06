@@ -13,8 +13,6 @@ use flate2::{bufread::GzDecoder, write::GzEncoder};
 use flate2::{bufread::ZlibDecoder, write::ZlibEncoder};
 use http::HeaderValue;
 
-use super::BUFFER_SIZE;
-#[cfg(feature = "compress")]
 use crate::Status;
 
 pub const ENCODING_HEADER: &str = "grpc-encoding";
@@ -121,6 +119,52 @@ fn is_enabled(encoding: CompressionEncoding, encodings: &[CompressionEncoding]) 
 }
 
 impl CompressionEncoding {
+    /// Validate an explicitly selected payload backend even when compression
+    /// support is not compiled in. Existing Protobuf paths keep their policy.
+    #[allow(clippy::result_large_err)]
+    pub fn from_encoding_header_strict(
+        headers: &http::HeaderMap,
+        config: &Option<Vec<Self>>,
+    ) -> Result<Option<Self>, Status> {
+        let Some(value) = headers.get(ENCODING_HEADER) else {
+            return Ok(None);
+        };
+        let value = value
+            .to_str()
+            .map_err(|_| Status::unimplemented("invalid grpc-encoding"))?;
+        match value {
+            "identity" => Ok(None),
+            #[cfg(feature = "gzip")]
+            "gzip"
+                if config
+                    .as_ref()
+                    .is_some_and(|list| list.contains(&Self::Gzip(None))) =>
+            {
+                Ok(Some(Self::Gzip(None)))
+            }
+            #[cfg(feature = "zlib")]
+            "zlib"
+                if config
+                    .as_ref()
+                    .is_some_and(|list| list.contains(&Self::Zlib(None))) =>
+            {
+                Ok(Some(Self::Zlib(None)))
+            }
+            #[cfg(feature = "zstd")]
+            "zstd"
+                if config
+                    .as_ref()
+                    .is_some_and(|list| list.contains(&Self::Zstd(None))) =>
+            {
+                Ok(Some(Self::Zstd(None)))
+            }
+            _ => {
+                let _ = config;
+                Err(Status::unimplemented("unsupported grpc-encoding"))
+            }
+        }
+    }
+
     /// make the compression encoding into a [HeaderValue]
     pub fn into_header_value(self) -> HeaderValue {
         match self {
@@ -322,38 +366,83 @@ fn write_chunks(
 }
 
 /// Decompress `len` bytes from `src_buf` into `dest_buf`.
+#[cfg(test)]
 pub(crate) fn decompress(
     encoding: CompressionEncoding,
     src_buf: &mut BytesMut,
     dest_buf: &mut BytesMut,
 ) -> Result<(), io::Error> {
-    let len = src_buf.len();
-    let estimate_decompressed_len = len * 2;
-    let capacity = ((estimate_decompressed_len / BUFFER_SIZE) + 1) * BUFFER_SIZE;
+    decompress_with_limit(encoding, src_buf, dest_buf, usize::MAX)
+}
 
-    dest_buf.reserve(capacity);
+pub(crate) fn decompress_with_limit(
+    encoding: CompressionEncoding,
+    src_buf: &mut BytesMut,
+    dest_buf: &mut BytesMut,
+    limit: usize,
+) -> Result<(), io::Error> {
+    let len = src_buf.len();
+    // Do not reserve the peer's claimed decompressed size or grow without a
+    // bound for compressed bombs. The writer checks each output chunk.
+    #[cfg(feature = "compress")]
+    let mut writer = LimitedWriter {
+        dest: dest_buf,
+        limit,
+    };
 
     match encoding {
         #[cfg(feature = "gzip")]
         CompressionEncoding::Gzip(_) => {
             let mut gz_decoder = GzDecoder::new(&src_buf[0..len]);
-            io::copy(&mut gz_decoder, &mut dest_buf.writer())?;
+            io::copy(&mut gz_decoder, &mut writer)?;
         }
         #[cfg(feature = "zlib")]
         CompressionEncoding::Zlib(_) => {
             let mut zlib_decoder = ZlibDecoder::new(&src_buf[0..len]);
-            io::copy(&mut zlib_decoder, &mut dest_buf.writer())?;
+            io::copy(&mut zlib_decoder, &mut writer)?;
         }
         #[cfg(feature = "zstd")]
         CompressionEncoding::Zstd(_) => {
             let mut zstd_decoder = zstd::Decoder::new(&src_buf[0..len])?;
-            io::copy(&mut zstd_decoder, &mut dest_buf.writer())?;
+            io::copy(&mut zstd_decoder, &mut writer)?;
         }
-        CompressionEncoding::Identity => dest_buf.extend_from_slice(&src_buf[..len]),
+        CompressionEncoding::Identity => {
+            if dest_buf.len().saturating_add(len) > limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    "decompressed message exceeds size limit",
+                ));
+            }
+            dest_buf.extend_from_slice(src_buf);
+        }
     };
 
     src_buf.advance(len);
     Ok(())
+}
+
+#[cfg(feature = "compress")]
+struct LimitedWriter<'a> {
+    dest: &'a mut BytesMut,
+    limit: usize,
+}
+
+#[cfg(feature = "compress")]
+impl io::Write for LimitedWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.dest.len().saturating_add(bytes.len()) > self.limit {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "decompressed message exceeds size limit",
+            ));
+        }
+        self.dest.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]

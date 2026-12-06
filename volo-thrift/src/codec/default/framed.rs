@@ -112,29 +112,27 @@ where
         reader: &mut BufReader<R>,
     ) -> Result<Option<ThriftMessage<Msg>>, ThriftException> {
         // check if is framed
-        if let Ok(buf) = reader.fill_buf_at_least(HEADER_DETECT_LENGTH).await {
-            if is_framed(buf) {
-                // read all the data out, and call inner decode instead of decode_async
-                let size = i32::from_be_bytes(buf[0..4].try_into().unwrap());
-                cx.stats_mut().set_read_size(size as usize + 4);
+        if let Ok(buf) = reader.fill_buf_at_least(HEADER_DETECT_LENGTH).await
+            && is_framed(buf)
+        {
+            // read all the data out, and call inner decode instead of decode_async
+            let size = i32::from_be_bytes(buf[0..4].try_into().unwrap());
+            cx.stats_mut().set_read_size(size as usize + 4);
 
-                reader.consume(4);
-                check_framed_size(size, self.max_frame_size)?;
+            reader.consume(4);
+            check_framed_size(size, self.max_frame_size)?;
 
-                let mut buffer = self.receive_frame.read(reader, size as usize).await?;
-                cx.stats_mut().record_read_end_at();
+            let mut buffer = self.receive_frame.read(reader, size as usize).await?;
+            cx.stats_mut().record_read_end_at();
 
-                // set has framed flag
-                crate::context::fields::set_framed(cx);
-                // decode inner
-                self.inner.decode(cx, &mut buffer)
-            } else {
-                // no Framed, just forward to inner decoder
-                self.inner.decode_async(cx, reader).await
-            }
-        } else {
-            self.inner.decode_async(cx, reader).await
+            // set has framed flag
+            crate::context::fields::set_framed(cx);
+            // decode inner
+            return self.inner.decode(cx, &mut buffer);
         }
+        // Only unframed async decoding needs a limit carried through the context.
+        super::thrift::MessageReadLimit::restrict(cx, self.max_frame_size);
+        self.inner.decode_async(cx, reader).await
     }
 }
 
