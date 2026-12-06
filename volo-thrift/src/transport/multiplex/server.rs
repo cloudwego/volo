@@ -20,6 +20,8 @@ use crate::{
 };
 
 const CHANNEL_SIZE: usize = 1024;
+/// Contexts kept per connection for reuse; a slow reader drops the excess.
+const RECYCLE_SIZE: usize = 64;
 
 pub async fn serve<Svc, Req, Resp, E, D>(
     mut encoder: E,
@@ -43,6 +45,13 @@ pub async fn serve<Svc, Req, Resp, E, D>(
     let (send_tx, mut send_rx) = mpsc::channel(CHANNEL_SIZE);
     let (error_send_tx, mut error_send_rx) =
         mpsc::channel::<(ServerContext, ThriftMessage<DummyMessage>)>(1);
+
+    // Each response owns its context until the writer encodes it. Recycle it
+    // instead of allocating a new extension buffer for every message. The
+    // channel is bounded and uses `try_send`: a slow reader must not let a
+    // pipelined burst retain one context per completed response, and a
+    // blocking send here could deadlock the serial write acknowledgement.
+    let (recycle_tx, mut recycle_rx) = mpsc::channel::<ServerContext>(RECYCLE_SIZE);
 
     tokio::spawn({
         let peer_addr = peer_addr.clone();
@@ -77,6 +86,8 @@ pub async fn serve<Svc, Req, Resp, E, D>(
                                         if cx.encode_conn_reset() {
                                             return;
                                         }
+                                        cx.reset(Default::default());
+                                        let _ = recycle_tx.try_send(cx);
                                     }
                                     None => {
                                         // log it
@@ -132,8 +143,9 @@ pub async fn serve<Svc, Req, Resp, E, D>(
     metainfo::METAINFO
         .scope(RefCell::new(MetaInfo::default()), async {
             loop {
-                // new context
-                let mut cx = ServerContext::default();
+                // Reuse a context recycled by the writer when one is available;
+                // otherwise allocate a fresh extension buffer.
+                let mut cx = recycle_rx.try_recv().unwrap_or_default();
                 if let Some(peer_addr) = &peer_addr {
                     cx.rpc_info_mut()
                         .caller_mut()

@@ -83,8 +83,8 @@ tracing-subscriber.workspace = true
 
 [features]
 default = ["gzip", "zlib"]
-gzip = ["compress"]
-zlib = ["compress"]
+gzip = ["compress", "flate2/zlib-rs"]
+zlib = ["compress", "flate2/zlib-rs"]
 zstd = ["dep:zstd", "compress"]
 compress = ["dep:flate2"]
 

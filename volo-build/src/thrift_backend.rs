@@ -695,8 +695,6 @@ impl pilota_build::CodegenBackend for VoloThriftBackend {
                 type Error = ::volo_thrift::ServerError;
 
                 async fn call<'s, 'cx>(&'s self, cx: &'cx mut ::volo_thrift::context::ServerContext, payload: ::volo_thrift::Bytes) -> ::std::result::Result<Self::Response, Self::Error> {{
-                    use ::volo::context::Context;
-
                     // Reconstruct TMessageIdentifier from context (zero-copy, message header already parsed)
                     let msg_ident = ::pilota::thrift::TMessageIdentifier::new(
                         cx.rpc_info.method().clone(),
@@ -704,8 +702,8 @@ impl pilota_build::CodegenBackend for VoloThriftBackend {
                         cx.seq_id.unwrap_or(0),
                     );
 
-                    // Protocol detected by ThriftCodec and recorded in context extensions.
-                    let use_compact = cx.extensions().contains::<::volo_thrift::ProtocolApacheCompact>();
+                    // Protocol detected by ThriftCodec and recorded in the buffered context fields.
+                    let use_compact = ::volo_thrift::context::protocol_is_compact(cx);
 
                     let mut payload = payload;
                     let req = ::volo_thrift::codec::default::multiservice::decode_entry::<{req_recv_name}>(
@@ -1010,10 +1008,10 @@ mod tests {
 
     fn find_first_service(cx: &Context) -> (DefId, std::sync::Arc<rir::Service>) {
         for (def_id, node) in cx.nodes().iter() {
-            if let rir::NodeKind::Item(item) = &node.kind {
-                if let Item::Service(svc) = &**item {
-                    return (*def_id, std::sync::Arc::new(svc.clone()));
-                }
+            if let rir::NodeKind::Item(item) = &node.kind
+                && let Item::Service(svc) = &**item
+            {
+                return (*def_id, std::sync::Arc::new(svc.clone()));
             }
         }
         panic!("no service found in parsed thrift");

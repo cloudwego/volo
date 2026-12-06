@@ -108,20 +108,20 @@ where
             e
         })?;
 
-        if let Some(ThriftMessage { meta, .. }) = &thrift_msg {
-            if meta.seq_id != cx.seq_id {
-                tracing::error!(
-                    "[VOLO] transport[{}] seq_id not match: {} != {}, cx: {:?}",
-                    self.id,
-                    meta.seq_id,
-                    cx.seq_id,
-                    cx,
-                );
-                return Err(ClientError::Application(ApplicationException::new(
-                    ApplicationExceptionKind::BAD_SEQUENCE_ID,
-                    format!("seq_id not match, cx: {cx:?}"),
-                )));
-            }
+        if let Some(ThriftMessage { meta, .. }) = &thrift_msg
+            && meta.seq_id != cx.seq_id
+        {
+            tracing::error!(
+                "[VOLO] transport[{}] seq_id not match: {} != {}, cx: {:?}",
+                self.id,
+                meta.seq_id,
+                cx.seq_id,
+                cx,
+            );
+            return Err(ClientError::Application(ApplicationException::new(
+                ApplicationExceptionKind::BAD_SEQUENCE_ID,
+                format!("seq_id not match, cx: {cx:?}"),
+            )));
         };
         Ok(thrift_msg)
     }
@@ -154,11 +154,13 @@ where
     }
 }
 
-impl<E, D> Poolable for ThriftTransport<E, D>
+impl<E, D> Poolable for Box<ThriftTransport<E, D>>
 where
     E: Encoder,
     D: Decoder,
 {
+    const EXCLUSIVE: bool = true;
+
     async fn reusable(&self) -> bool {
         #[cfg(feature = "shmipc")]
         if self.shmipc_helper.available() {

@@ -7,7 +7,7 @@ For detailed per-crate documentation, see the CLAUDE.md in each sub-crate direct
 [Volo](https://github.com/cloudwego/volo) is a high-performance Rust RPC framework by CloudWeGo (ByteDance). It supports Thrift, gRPC, and HTTP protocols with fully async design (Tokio), zero-copy optimizations, and middleware via Service/Layer abstractions (motore).
 
 - Rust Edition: 2024
-- MSRV: 1.85.0
+- MSRV: 1.88.0
 - Current Version: 0.12.x
 
 ## Workspace Structure

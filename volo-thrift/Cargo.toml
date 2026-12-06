@@ -35,6 +35,7 @@ linkedbytes.workspace = true
 linked-hash-map.workspace = true
 num_enum.workspace = true
 parking_lot.workspace = true
+crossbeam-queue = "0.3"
 paste.workspace = true
 pin-project.workspace = true
 scopeguard.workspace = true

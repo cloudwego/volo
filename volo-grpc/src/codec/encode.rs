@@ -21,6 +21,8 @@ where
     S: Stream<Item = Result<T, Status>> + Send + 'static,
     T: Message + 'static,
 {
+    let compression_encoding = compression_encoding.filter(|c| *c != CompressionEncoding::Identity);
+    let mut encoder = DefaultEncoder::default();
     Box::pin(async_stream::stream! {
         futures_util::pin_mut!(source);
 
@@ -28,23 +30,13 @@ where
             match source.next().await {
                 Some(Ok(item)) => {
                     let mut buf = LinkedBytes::with_capacity(BUFFER_SIZE);
-                    let mut compressed_buf = if compression_encoding.is_some() {
-                        LinkedBytes::with_capacity(BUFFER_SIZE)
-                    } else {
-                        LinkedBytes::new()
-                    };
+                    buf.put_slice(&[0; PREFIX_LEN]);
 
-                    buf.reserve(PREFIX_LEN);
-                    unsafe {
-                        buf.advance_mut(PREFIX_LEN);
-                    }
-
-                    let mut encoder=DefaultEncoder::default();
-
-                    if let Some(config)=compression_encoding{
-                        encoder.encode(item, &mut compressed_buf)
+                    if let Some(config) = compression_encoding {
+                        let mut payload = LinkedBytes::with_capacity(BUFFER_SIZE);
+                        encoder.encode(item, &mut payload)
                             .map_err(|err| Status::internal(format!("Error encoding: {err}")))?;
-                        compress(config,&mut compressed_buf.concat(), buf.bytes_mut())
+                        compress(config, payload.into_iter_list(), buf.bytes_mut())
                             .map_err(|err| Status::internal(format!("Error compressing: {err}")))?;
                     } else {
                         encoder.encode(item, &mut buf)
@@ -161,8 +153,8 @@ pub mod tests {
             yield Ok(EchoRequest { message: "Volo".into() });
         };
 
-        let compression_encoding = Some(CompressionEncoding::Gzip(Some(GzipConfig::default())));
-        let mut stream = encode(source, compression_encoding);
+        let compression_encoding = CompressionEncoding::Gzip(Some(GzipConfig::default()));
+        let mut stream = encode(source, Some(compression_encoding));
 
         // frame
         let frame = stream.next().await.unwrap().unwrap();
@@ -173,7 +165,7 @@ pub mod tests {
         let mut compressed_data = BytesMut::from(&data[PREFIX_LEN..]);
         let mut uncompressed_data_mut = BytesMut::new();
         decompress(
-            compression_encoding.unwrap(),
+            compression_encoding,
             &mut compressed_data,
             &mut uncompressed_data_mut,
         )
@@ -195,8 +187,8 @@ pub mod tests {
             yield Ok(EchoRequest { message: "Volo".into() });
         };
 
-        let compression_encoding = Some(CompressionEncoding::Zlib(Some(ZlibConfig::default())));
-        let mut stream = encode(source, compression_encoding);
+        let compression_encoding = CompressionEncoding::Zlib(Some(ZlibConfig::default()));
+        let mut stream = encode(source, Some(compression_encoding));
 
         // frame
         let frame = stream.next().await.unwrap().unwrap();
@@ -207,7 +199,7 @@ pub mod tests {
         let mut compressed_data = BytesMut::from(&data[PREFIX_LEN..]);
         let mut uncompressed_data_mut = BytesMut::new();
         decompress(
-            compression_encoding.unwrap(),
+            compression_encoding,
             &mut compressed_data,
             &mut uncompressed_data_mut,
         )
@@ -229,8 +221,8 @@ pub mod tests {
             yield Ok(EchoRequest { message: "Volo".into() });
         };
 
-        let compression_encoding = Some(CompressionEncoding::Zstd(Some(ZstdConfig::default())));
-        let mut stream = encode(source, compression_encoding);
+        let compression_encoding = CompressionEncoding::Zstd(Some(ZstdConfig::default()));
+        let mut stream = encode(source, Some(compression_encoding));
 
         // frame
         let frame = stream.next().await.unwrap().unwrap();
@@ -241,7 +233,7 @@ pub mod tests {
         let mut compressed_data = BytesMut::from(&data[PREFIX_LEN..]);
         let mut uncompressed_data_mut = BytesMut::new();
         decompress(
-            compression_encoding.unwrap(),
+            compression_encoding,
             &mut compressed_data,
             &mut uncompressed_data_mut,
         )

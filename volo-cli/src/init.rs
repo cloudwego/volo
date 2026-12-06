@@ -180,13 +180,13 @@ impl Init {
         ];
 
         for path in paths {
-            if let Ok(metadata) = std::fs::metadata(&path) {
-                if metadata.len() > 0 {
-                    eprintln!(
-                        "{DEFAULT_CONFIG_FILE} already exists, the initialization is not allowed!"
-                    );
-                    std::process::exit(1);
-                }
+            if let Ok(metadata) = std::fs::metadata(&path)
+                && metadata.len() > 0
+            {
+                eprintln!(
+                    "{DEFAULT_CONFIG_FILE} already exists, the initialization is not allowed!"
+                );
+                std::process::exit(1);
             }
         }
 

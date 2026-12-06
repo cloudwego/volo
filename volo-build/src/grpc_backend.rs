@@ -904,10 +904,10 @@ mod tests {
 
     fn find_first_service(cx: &Context) -> (DefId, std::sync::Arc<rir::Service>) {
         for (def_id, node) in cx.nodes().iter() {
-            if let rir::NodeKind::Item(item) = &node.kind {
-                if let rir::Item::Service(svc) = &**item {
-                    return (*def_id, svc.clone().into());
-                }
+            if let rir::NodeKind::Item(item) = &node.kind
+                && let rir::Item::Service(svc) = &**item
+            {
+                return (*def_id, svc.clone().into());
             }
         }
         panic!("no service found in parsed proto");

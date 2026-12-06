@@ -149,17 +149,16 @@ impl<T: Message + Default> RecvStream<T> {
                 }
             };
             let len = self.buf.get_u32() as usize;
-            self.buf.reserve(len);
 
             self.state = State::Body(compression_encoding, len);
         }
 
         if let State::Body(compression_encoding, len) = &self.state {
-            // data is not enough to decode body, return and keep reading
-            if self.buf.remaining() < *len || self.buf.len() < *len {
+            if self.buf.len() < *len {
                 return Ok(None);
             }
             trace!("[VOLO-GRPC] streaming reading body: {:?}", self.buf);
+            let detach_small_payload = *len < 4 * 1024 && self.buf.capacity() > 64 * 1024;
             let mut buf = self.buf.split_to(*len);
             let decode_result = if let Some(encoding) = compression_encoding {
                 self.decompress_buf.clear();
@@ -174,9 +173,23 @@ impl<T: Message + Default> RecvStream<T> {
                     };
                     return Err(Status::new(Code::Internal, message));
                 }
-                DefaultDecoder::<T>::decode(&mut self.decoder, self.decompress_buf.split().freeze())
+                let payload = if self.decompress_buf.len() < 4 * 1024
+                    && self.decompress_buf.capacity() > 64 * 1024
+                {
+                    let payload = bytes::Bytes::copy_from_slice(&self.decompress_buf);
+                    self.decompress_buf.clear();
+                    payload
+                } else {
+                    self.decompress_buf.split().freeze()
+                };
+                DefaultDecoder::<T>::decode(&mut self.decoder, payload)
             } else {
-                DefaultDecoder::<T>::decode(&mut self.decoder, buf.freeze())
+                let payload = if detach_small_payload {
+                    bytes::Bytes::copy_from_slice(&buf)
+                } else {
+                    buf.freeze()
+                };
+                DefaultDecoder::<T>::decode(&mut self.decoder, payload)
             };
 
             return match decode_result {
@@ -207,7 +220,20 @@ impl<T: Message + Default> Stream for RecvStream<T> {
 
             match ready!(Pin::new(&mut self.body).poll_frame(cx)) {
                 Some(Ok(frame)) => match frame.into_data() {
-                    Ok(data) => self.buf.put(data),
+                    Ok(data) => {
+                        if let State::Body(_, len) = self.state {
+                            let buffered = self.buf.len();
+                            // Count only received DATA. Reserve before appending
+                            // the frame that crosses the threshold so it cannot
+                            // grow the buffer once here and again on decode.
+                            if self.buf.capacity() < len
+                                && buffered.saturating_add(data.len()) >= len.div_ceil(4)
+                            {
+                                self.buf.reserve(len - buffered);
+                            }
+                        }
+                        self.buf.put(data);
+                    }
                     Err(trailer) => {
                         break Some(trailer);
                     }

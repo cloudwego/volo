@@ -268,12 +268,14 @@ impl UnaryService<Address> for ShmipcMakeTransport {
             ));
         }
 
-        let sm = get_or_try_init_shared(&SESSION_MANAGERS, addr.clone(), || async move {
-            let config = super::config::session_manager_config();
-            tracing::debug!("ShmipcMakeTransport: config: {config:?}");
-            SessionManager::new(config, Connector, addr)
-                .await
-                .map_err(Into::<io::Error>::into)
+        let sm = get_or_try_init_shared(&SESSION_MANAGERS, addr.clone(), || {
+            Box::pin(async move {
+                let config = super::config::session_manager_config();
+                tracing::debug!("ShmipcMakeTransport: config: {config:?}");
+                SessionManager::new(config, Connector, addr)
+                    .await
+                    .map_err(Into::<io::Error>::into)
+            })
         })
         .await
         .map_err(|err| io::Error::new(err.kind(), err.to_string()))?;

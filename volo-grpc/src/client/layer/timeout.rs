@@ -10,7 +10,7 @@ use motore::{Service, layer::Layer};
 use pin_project::pin_project;
 use tokio::time::{self, Sleep};
 
-use crate::{Request, context::ClientContext, metadata::MetadataValue, status::Status};
+use crate::{Request, context::ClientContext, status::Status};
 
 /// Timeout middleware that enforces deadlines from ClientContext.
 #[derive(Debug, Clone)]
@@ -66,14 +66,10 @@ where
         };
 
         if let Some(timeout) = timeout_duration {
-            let header_val = duration_to_grpc_timeout(timeout);
-            // Convert to gRPC metadata value and add to outgoing request with header
-            if let Ok(meta_val) = MetadataValue::from_str(&header_val) {
-                req.metadata_mut()
-                    .insert(crate::metadata::GRPC_TIMEOUT_HEADER, meta_val);
-            } else {
-                tracing::warn!("Invalid grpc-timeout value: {}", header_val);
-            }
+            req.metadata_mut().headers_mut().insert(
+                crate::metadata::GRPC_TIMEOUT_HEADER,
+                duration_to_grpc_timeout(timeout),
+            );
         }
 
         let sleep = timeout_duration.map(time::sleep);
@@ -104,33 +100,46 @@ where
 /// - `duration`: The `Duration` to convert.
 ///
 /// # Returns
-/// A `String` representing the gRPC timeout format.
-fn duration_to_grpc_timeout(duration: Duration) -> String {
-    let secs = duration.as_secs();
-    let nanos = duration.subsec_nanos();
-
-    if nanos == 0 {
-        if secs % 3600 == 0 {
-            let hrs = secs / 3600;
-            format!("{hrs}H")
-        } else if secs % 60 == 0 {
-            let mins = secs / 60;
-            format!("{mins}M")
-        } else {
-            format!("{secs}S")
+/// A header value representing the gRPC timeout format.
+pub(crate) fn duration_to_grpc_timeout(duration: Duration) -> http::HeaderValue {
+    const MAX: u128 = 99_999_999;
+    const UNITS: [(u8, u128); 6] = [
+        (b'H', 3_600_000_000_000),
+        (b'M', 60_000_000_000),
+        (b'S', 1_000_000_000),
+        (b'm', 1_000_000),
+        (b'u', 1_000),
+        (b'n', 1),
+    ];
+    let nanos = duration.as_nanos();
+    for (unit, scale) in UNITS {
+        if nanos.is_multiple_of(scale) && nanos / scale <= MAX {
+            return timeout_header(nanos / scale, unit);
         }
-    } else if secs == 0 && nanos % 1_000_000 == 0 {
-        let millis = nanos / 1_000_000;
-        format!("{millis}m")
-    } else if secs == 0 && nanos % 1_000 == 0 {
-        let micros = nanos / 1_000;
-        format!("{micros}u")
-    } else if secs == 0 {
-        format!("{nanos}n")
-    } else {
-        let total_nanos = secs * 1_000_000_000 + nanos as u64;
-        format!("{total_nanos}n")
     }
+    for (unit, scale) in UNITS.into_iter().rev() {
+        let rounded = nanos.div_ceil(scale);
+        if rounded <= MAX {
+            return timeout_header(rounded, unit);
+        }
+    }
+    timeout_header(MAX, b'H')
+}
+
+// Eight decimal digits plus a unit, without an intermediate heap String.
+fn timeout_header(mut value: u128, unit: u8) -> http::HeaderValue {
+    let mut buffer = [0; 9];
+    buffer[8] = unit;
+    let mut start = 8;
+    loop {
+        start -= 1;
+        buffer[start] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    http::HeaderValue::from_bytes(&buffer[start..]).expect("decimal timeout is ASCII")
 }
 
 #[pin_project]
@@ -208,5 +217,15 @@ mod tests {
     fn test_nanoseconds() {
         let converted_duration = duration_to_grpc_timeout(Duration::from_nanos(82));
         assert_eq!("82n", converted_duration);
+    }
+
+    #[test]
+    fn timeout_rounding_is_bounded_and_never_overflows_the_wire_field() {
+        assert_eq!(
+            duration_to_grpc_timeout(Duration::from_nanos(100_000_001)),
+            "100001u"
+        );
+        assert_eq!(duration_to_grpc_timeout(Duration::ZERO), "0H");
+        assert_eq!(duration_to_grpc_timeout(Duration::MAX), "99999999H");
     }
 }

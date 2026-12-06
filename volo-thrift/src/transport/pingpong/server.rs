@@ -13,7 +13,7 @@ use volo::{net::Address, volo_unreachable};
 use crate::{
     DummyMessage, EntryMessage, ServerError, ThriftMessage,
     codec::{Decoder, Encoder},
-    context::{SERVER_CONTEXT_CACHE, ServerContext, ThriftContext},
+    context::{ServerContext, ThriftContext},
     protocol::TMessageType,
     server_error_to_application_exception, thrift_exception_to_application_exception,
     tracing::SpanProvider,
@@ -45,12 +45,9 @@ pub async fn serve<Svc, Req, Resp, E, D, SP>(
         .scope(RefCell::new(MetaInfo::default()), async {
             #[cfg(feature = "shmipc")]
             let helper = decoder.shmipc_helper();
+            // A serial connection can reuse the same request context in place.
+            let mut cx = ServerContext::default();
             loop {
-                // new context
-                let mut cx = SERVER_CONTEXT_CACHE.with(|cache| {
-                    let mut cache = cache.borrow_mut();
-                    cache.pop().unwrap_or_default()
-                });
                 if let Some(peer_addr) = &peer_addr {
                     cx.rpc_info.caller_mut().set_address(peer_addr.clone());
                 }
@@ -153,14 +150,14 @@ pub async fn serve<Svc, Req, Resp, E, D, SP>(
                                         thrift_exception_to_application_exception(e),
                                     ),
                                 );
-                                if let Err(e) = encoder.encode(&mut cx, msg).await {
-                                    if should_log(&e) {
-                                        error!(
-                                            "[VOLO] server send error error: {:?}, cx: {:?}, \
-                                             peer_addr: {:?}",
-                                            e, cx, peer_addr
-                                        );
-                                    }
+                                if let Err(e) = encoder.encode(&mut cx, msg).await
+                                    && should_log(&e)
+                                {
+                                    error!(
+                                        "[VOLO] server send error error: {:?}, cx: {:?}, \
+                                         peer_addr: {:?}",
+                                        e, cx, peer_addr
+                                    );
                                 }
                             }
                             stat_tracer.iter().for_each(|f| f(&cx));
@@ -174,13 +171,7 @@ pub async fn serve<Svc, Req, Resp, E, D, SP>(
                     });
 
                     span_provider.leave_serve(&cx);
-                    SERVER_CONTEXT_CACHE.with(|cache| {
-                        let mut cache = cache.borrow_mut();
-                        if cache.len() < cache.capacity() {
-                            cx.reset(Default::default());
-                            cache.push(cx);
-                        }
-                    });
+                    cx.reset(Default::default());
                     Ok(())
                 }
                 .instrument(serve_span)

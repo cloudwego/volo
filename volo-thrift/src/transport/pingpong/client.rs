@@ -9,7 +9,7 @@ use crate::{
     context::ClientContext,
     protocol::TMessageType,
     transport::{
-        dial::TransportAcquirer,
+        dial::{NativeMaker, TransportAcquirer},
         pingpong::thrift_transport::ThriftTransport,
         pool::{Config, Ver},
     },
@@ -40,19 +40,47 @@ where
     }
 }
 
+impl<MkT, MkC> MakeClientTransport<MkT, MkC>
+where
+    MkT: MakeTransport,
+    MkC: MakeCodec<MkT::ReadHalf, MkT::WriteHalf> + Sync,
+{
+    async fn make(
+        &self,
+        target: Address,
+    ) -> io::Result<ThriftTransport<MkC::Encoder, MkC::Decoder>> {
+        let make_transport = self.make_transport.clone();
+        let (rh, wh) = make_transport.make_transport(target).await?;
+        Ok(ThriftTransport::new(rh, wh, self.make_codec.clone()))
+    }
+}
+
+impl<MkT, MkC> NativeMaker for MakeClientTransport<MkT, MkC>
+where
+    MkT: MakeTransport,
+    MkC: MakeCodec<MkT::ReadHalf, MkT::WriteHalf> + Sync,
+{
+    type Transport = ThriftTransport<MkC::Encoder, MkC::Decoder>;
+
+    #[cfg(feature = "shmipc")]
+    fn make_direct(
+        &self,
+        target: Address,
+    ) -> impl std::future::Future<Output = io::Result<Self::Transport>> + Send {
+        self.make(target)
+    }
+}
+
 impl<MkT, MkC> UnaryService<Address> for MakeClientTransport<MkT, MkC>
 where
     MkT: MakeTransport,
     MkC: MakeCodec<MkT::ReadHalf, MkT::WriteHalf> + Sync,
 {
-    type Response = ThriftTransport<MkC::Encoder, MkC::Decoder>;
+    type Response = Box<ThriftTransport<MkC::Encoder, MkC::Decoder>>;
     type Error = io::Error;
 
-    #[inline]
     async fn call(&self, target: Address) -> Result<Self::Response, Self::Error> {
-        let make_transport = self.make_transport.clone();
-        let (rh, wh) = make_transport.make_transport(target).await?;
-        Ok(ThriftTransport::new(rh, wh, self.make_codec.clone()))
+        self.make(target).await.map(Box::new)
     }
 }
 
@@ -121,18 +149,18 @@ where
             helper.available().then(|| helper.close_guard())
         };
         let resp = acquired.transport_mut().send(cx, req, oneway).await;
-        if let Ok(None) = resp {
-            if !oneway {
-                return Err(crate::ClientError::Transport(
-                    pilota::thrift::TransportException::from(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        format!(
-                            "an unexpected end of file from server, rpc_info: {:?}",
-                            cx.rpc_info
-                        ),
-                    )),
-                ));
-            }
+        if let Ok(None) = resp
+            && !oneway
+        {
+            return Err(crate::ClientError::Transport(
+                pilota::thrift::TransportException::from(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "an unexpected end of file from server, rpc_info: {:?}",
+                        cx.rpc_info
+                    ),
+                )),
+            ));
         }
         // Shmipc manages its own stream pool; recycle only completed calls.
         #[cfg(feature = "shmipc")]

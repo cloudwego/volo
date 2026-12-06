@@ -50,7 +50,7 @@ pub struct Status {
     /// Custom metadata, found in the user-defined headers.
     /// If the metadata contains any headers with names reserved either by the gRPC spec
     /// or by `Status` fields above, they will be ignored.
-    metadata: MetadataMap,
+    metadata: Option<Box<MetadataMap>>,
     /// Optional underlying error.
     source: Option<Arc<dyn Error + Send + Sync + 'static>>,
 }
@@ -174,7 +174,7 @@ impl Status {
             code,
             message: message.into(),
             details: Bytes::new(),
-            metadata: MetadataMap::new(),
+            metadata: None,
             source: None,
         }
     }
@@ -464,7 +464,7 @@ impl Status {
                     code,
                     message,
                     details,
-                    metadata: MetadataMap::from_headers(other_headers),
+                    metadata: boxed_metadata(MetadataMap::from_headers(other_headers)),
                     source: None,
                 },
                 Err(err) => {
@@ -473,7 +473,7 @@ impl Status {
                         code: Code::Unknown,
                         message: format!("Error deserializing status message header: {err}"),
                         details,
-                        metadata: MetadataMap::from_headers(other_headers),
+                        metadata: boxed_metadata(MetadataMap::from_headers(other_headers)),
                         source: None,
                     }
                 }
@@ -487,14 +487,14 @@ impl Status {
         trailers: Option<&HeaderMap>,
         status_code: http::StatusCode,
     ) -> Result<(), Option<Self>> {
-        if let Some(trailers) = trailers {
-            if let Some(status) = Self::from_header_map(trailers) {
-                return if status.code() == Code::Ok {
-                    Ok(())
-                } else {
-                    Err(status.into())
-                };
-            }
+        if let Some(trailers) = trailers
+            && let Some(status) = Self::from_header_map(trailers)
+        {
+            return if status.code() == Code::Ok {
+                Ok(())
+            } else {
+                Err(status.into())
+            };
         }
         trace!("[VOLO] trailers missing grpc-status");
         let code = match status_code {
@@ -540,18 +540,19 @@ impl Status {
 
     /// Get a reference to the custom metadata.
     pub fn metadata(&self) -> &MetadataMap {
-        &self.metadata
+        static EMPTY: std::sync::LazyLock<MetadataMap> = std::sync::LazyLock::new(MetadataMap::new);
+        self.metadata.as_deref().unwrap_or(&EMPTY)
     }
 
     /// Get a mutable reference to the custom metadata.
     pub fn metadata_mut(&mut self) -> &mut MetadataMap {
-        &mut self.metadata
+        self.metadata.get_or_insert_with(Box::default)
     }
 
     /// Convert to HeaderMap
     #[allow(clippy::result_large_err)]
     pub fn to_header_map(&self) -> Result<HeaderMap, Self> {
-        let mut header_map = HeaderMap::with_capacity(3 + self.metadata.len());
+        let mut header_map = HeaderMap::with_capacity(3 + self.metadata().len());
         self.add_header(&mut header_map)?;
         Ok(header_map)
     }
@@ -559,7 +560,7 @@ impl Status {
     /// Insert the associated code, message, and binary details field into the `HeaderMap`.
     #[allow(clippy::result_large_err)]
     pub(crate) fn add_header(&self, header_map: &mut HeaderMap) -> Result<(), Self> {
-        header_map.extend(self.metadata.clone().into_sanitized_headers());
+        header_map.extend(self.metadata().clone().into_sanitized_headers());
 
         // add 'grpc-status'
         header_map.insert(GRPC_STATUS_HEADER_CODE, self.code.to_header_value());
@@ -611,7 +612,7 @@ impl Status {
             code,
             message: message.into(),
             details,
-            metadata,
+            metadata: boxed_metadata(metadata),
             source: None,
         }
     }
@@ -627,6 +628,10 @@ impl Status {
         self.add_header(response.headers_mut()).unwrap();
         response
     }
+}
+
+fn boxed_metadata(metadata: MetadataMap) -> Option<Box<MetadataMap>> {
+    (!metadata.is_empty()).then(|| Box::new(metadata))
 }
 
 fn find_status_in_source_chain(err: &(dyn Error + 'static)) -> Option<Status> {
@@ -671,8 +676,8 @@ impl fmt::Debug for Status {
             builder.field("details", &self.details);
         }
 
-        if !self.metadata.is_empty() {
-            builder.field("metadata", &self.metadata);
+        if !self.metadata().is_empty() {
+            builder.field("metadata", self.metadata());
         }
 
         builder.field("source", &self.source);

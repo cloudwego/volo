@@ -9,7 +9,7 @@ use crate::{
     context::ClientContext,
     protocol::TMessageType,
     transport::{
-        dial::TransportAcquirer,
+        dial::{NativeMaker, TransportAcquirer},
         multiplex::thrift_transport::ThriftTransport,
         pool::{Config, Ver},
     },
@@ -49,6 +49,23 @@ where
             make_codec,
             _phantom: PhantomData,
         }
+    }
+}
+
+impl<MkT, MkC, Resp> NativeMaker for MakeClientTransport<MkT, MkC, Resp>
+where
+    MkT: MakeTransport,
+    MkC: MakeCodec<MkT::ReadHalf, MkT::WriteHalf> + Sync,
+    Resp: EntryMessage + Send + 'static,
+{
+    type Transport = ThriftTransport<MkC::Encoder, Resp>;
+
+    #[cfg(feature = "shmipc")]
+    fn make_direct(
+        &self,
+        target: Address,
+    ) -> impl std::future::Future<Output = Result<Self::Transport, Self::Error>> + Send {
+        self.call(target)
     }
 }
 
@@ -141,15 +158,15 @@ where
         // A multiplex acquire always yields a pooled lease (shmipc candidates are skipped).
         let acquired = self.acquirer.acquire(cx, Ver::Multiplex).await?;
         let resp = acquired.transport().send(cx, req, oneway).await;
-        if let Ok(None) = resp {
-            if !oneway {
-                return Err(ClientError::Transport(
-                    pilota::thrift::TransportException::from(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        format!("an unexpected end of file from server, cx: {cx:?}"),
-                    )),
-                ));
-            }
+        if let Ok(None) = resp
+            && !oneway
+        {
+            return Err(ClientError::Transport(
+                pilota::thrift::TransportException::from(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("an unexpected end of file from server, cx: {cx:?}"),
+                )),
+            ));
         }
         if cx.transport.should_reuse && resp.is_ok() {
             acquired.reuse().await;

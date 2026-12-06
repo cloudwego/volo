@@ -139,13 +139,13 @@ impl ZeroCopyDecoder for ThriftCodec {
                     let index = p.index();
                     p.buf().advance(index);
                 }
-                cx.extensions_mut().insert(ProtocolBinary);
+                crate::context::fields::set_binary(cx);
                 Ok(Some(msg))
             }
             Protocol::ApacheCompact => {
                 let mut p = TCompactInputProtocol::new(bytes);
                 let msg = ThriftMessage::<Msg>::decode(&mut p, cx)?;
-                cx.extensions_mut().insert(ProtocolApacheCompact);
+                crate::context::fields::set_compact(cx);
                 Ok(Some(msg))
             }
             p => Err(pilota::thrift::new_protocol_exception(
@@ -185,13 +185,13 @@ impl ZeroCopyDecoder for ThriftCodec {
             Protocol::Binary => {
                 let mut p = TAsyncBinaryProtocol::new(reader);
                 let msg = ThriftMessage::<Msg>::decode_async(&mut p, cx).await?;
-                cx.extensions_mut().insert(ProtocolBinary);
+                crate::context::fields::set_binary(cx);
                 Ok(Some(msg))
             }
             Protocol::ApacheCompact => {
                 let mut p = TAsyncCompactProtocol::new(reader);
                 let msg = ThriftMessage::<Msg>::decode_async(&mut p, cx).await?;
-                cx.extensions_mut().insert(ProtocolApacheCompact);
+                crate::context::fields::set_compact(cx);
                 Ok(Some(msg))
             }
             p => Err(pilota::thrift::new_protocol_exception(
@@ -232,9 +232,9 @@ impl ZeroCopyEncoder for ThriftCodec {
         // for the client side, the match expression will always be `&self.protocol`
         // TODO: use the protocol in TTHeader?
         let mut protocol = self.protocol;
-        if cx.extensions().contains::<ProtocolBinary>() {
+        if crate::context::fields::has_binary(cx) {
             protocol = Protocol::Binary;
-        } else if cx.extensions().contains::<ProtocolApacheCompact>() {
+        } else if crate::context::fields::has_compact(cx) {
             protocol = Protocol::ApacheCompact;
         }
         match protocol {
@@ -290,9 +290,9 @@ impl ZeroCopyEncoder for ThriftCodec {
         // for the client side, the match expression will always be `&self.protocol`
         // TODO: use the protocol in TTHeader?
         let mut protocol = self.protocol;
-        if cx.extensions().contains::<ProtocolBinary>() {
+        if crate::context::fields::has_binary(cx) {
             protocol = Protocol::Binary;
-        } else if cx.extensions().contains::<ProtocolApacheCompact>() {
+        } else if crate::context::fields::has_compact(cx) {
             protocol = Protocol::ApacheCompact;
         }
         match protocol {

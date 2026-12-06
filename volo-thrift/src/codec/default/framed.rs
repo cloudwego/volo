@@ -1,7 +1,7 @@
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, Bytes};
 use linkedbytes::LinkedBytes;
 use pilota::thrift::{ProtocolException, ThriftException, rw_ext::WriteExt};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead};
 use tracing::trace;
 use volo::{context::Role, util::buf_reader::BufReader};
 
@@ -58,6 +58,7 @@ pub struct HasFramed;
 pub struct FramedDecoder<D: ZeroCopyDecoder> {
     inner: D,
     max_frame_size: i32,
+    receive_frame: super::DecodeBuffer,
 }
 
 impl<D: ZeroCopyDecoder> FramedDecoder<D> {
@@ -66,6 +67,7 @@ impl<D: ZeroCopyDecoder> FramedDecoder<D> {
         Self {
             inner,
             max_frame_size,
+            receive_frame: super::DecodeBuffer::default(),
         }
     }
 }
@@ -93,7 +95,7 @@ where
             let size = bytes.get_i32();
             check_framed_size(size, self.max_frame_size)?;
             // set has framed flag
-            cx.extensions_mut().insert(HasFramed);
+            crate::context::fields::set_framed(cx);
         }
         // decode inner
         self.inner.decode(cx, bytes)
@@ -119,17 +121,11 @@ where
                 reader.consume(4);
                 check_framed_size(size, self.max_frame_size)?;
 
-                let mut buffer = BytesMut::with_capacity(size as usize);
-
-                unsafe {
-                    buffer.set_len(size as usize);
-                }
-                reader.read_exact(&mut buffer[..size as usize]).await?;
+                let mut buffer = self.receive_frame.read(reader, size as usize).await?;
                 cx.stats_mut().record_read_end_at();
 
-                let mut buffer = buffer.freeze();
                 // set has framed flag
-                cx.extensions_mut().insert(HasFramed);
+                crate::context::fields::set_framed(cx);
                 // decode inner
                 self.inner.decode(cx, &mut buffer)
             } else {
@@ -188,7 +184,7 @@ where
     ) -> Result<(), ThriftException> {
         let dst = linked_bytes.bytes_mut();
         // only encode framed if role is client or server has detected framed in decode
-        if cx.rpc_info().role() == Role::Client || cx.extensions().contains::<HasFramed>() {
+        if cx.rpc_info().role() == Role::Client || crate::context::fields::has_framed(cx) {
             // encode framed first
             dst.write_i32(self.inner_size);
             trace!(
@@ -208,7 +204,7 @@ where
         let (real_size, malloc_size) = self.inner.size(cx, msg)?;
         self.inner_size = real_size as i32;
         // only calc framed size if role is client or server has detected framed in decode
-        if cx.rpc_info().role() == Role::Client || cx.extensions().contains::<HasFramed>() {
+        if cx.rpc_info().role() == Role::Client || crate::context::fields::has_framed(cx) {
             check_framed_size(self.inner_size, self.max_frame_size)?;
             Ok((
                 real_size + FRAMED_HEADER_SIZE,

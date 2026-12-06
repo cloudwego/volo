@@ -44,6 +44,7 @@ pub use callopt::CallOpt;
 
 use self::layer::timeout::TimeoutLayer;
 
+pub(crate) mod future_storage;
 pub mod layer;
 
 pub struct ClientBuilder<IL, OL, MkClient, Req, Resp, MkT, MkC, LB> {
@@ -532,10 +533,10 @@ where
     async fn call(&self, cx: &mut ClientContext, req: Req) -> Result<Self::Response, Self::Error> {
         let msg = ThriftMessage::mk_client_msg(cx, req);
         let resp = self.inner.call(cx, msg).await;
-        if self.read_biz_error {
-            if let Some(biz_err) = cx.common_stats.biz_error() {
-                return Err(biz_err.clone().into());
-            }
+        if self.read_biz_error
+            && let Some(biz_err) = cx.common_stats.biz_error()
+        {
+            return Err(biz_err.clone().into());
         }
         match resp {
             Ok(Some(ThriftMessage { data: Ok(data), .. })) => Ok(Some(data)),
@@ -609,14 +610,35 @@ where
             read_biz_error: self.enable_biz_error,
         };
 
+        let lb_layer = self.mk_lb.make();
         let transport = if !self.disable_timeout_layer {
-            BoxCloneService::new(self.outer_layer.layer(BoxCloneService::new(
-                TimeoutLayer::new().layer(self.mk_lb.make().layer(self.inner_layer.layer(msg_svc))),
-            )))
+            BoxCloneService::new(future_storage::ReuseCall(
+                TimeoutLayer::new().layer(lb_layer.layer(self.inner_layer.layer(msg_svc))),
+            ))
         } else {
-            BoxCloneService::new(self.outer_layer.layer(BoxCloneService::new(
-                self.mk_lb.make().layer(self.inner_layer.layer(msg_svc)),
-            )))
+            BoxCloneService::new(future_storage::ReuseCall(
+                lb_layer.layer(self.inner_layer.layer(msg_svc)),
+            ))
+        };
+        let transport = self.outer_layer.layer(transport);
+        // Identity outer layers return the already erased service. Wrapping it in another
+        // BoxCloneService would allocate and dynamically dispatch twice on every RPC.
+        let transport = if (&transport as &dyn std::any::Any).is::<BoxCloneService<
+            ClientContext,
+            Req,
+            Option<Resp>,
+            <OL::Service as Service<ClientContext, Req>>::Error,
+        >>() {
+            *(Box::new(transport) as Box<dyn std::any::Any>)
+                .downcast::<BoxCloneService<
+                    ClientContext,
+                    Req,
+                    Option<Resp>,
+                    <OL::Service as Service<ClientContext, Req>>::Error,
+                >>()
+                .unwrap()
+        } else {
+            BoxCloneService::new(transport)
         };
 
         self.mk_client.mk_client(Client {

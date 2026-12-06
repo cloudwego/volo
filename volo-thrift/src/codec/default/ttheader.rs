@@ -5,7 +5,7 @@
 
 #![allow(clippy::mutable_key_type)]
 
-use std::{collections::HashMap, net::SocketAddr, time::Duration};
+use std::{collections::HashMap, fmt::Write as _, net::SocketAddr, time::Duration};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use linkedbytes::LinkedBytes;
@@ -14,7 +14,7 @@ use num_enum::TryFromPrimitive;
 use pilota::thrift::{
     ProtocolException, ProtocolExceptionKind, ThriftException, new_protocol_exception,
 };
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead};
 use tracing::{trace, warn};
 use volo::{FastStr, context::Role, util::buf_reader::BufReader};
 
@@ -57,11 +57,15 @@ struct BizErrorExtra(FastStr);
 #[derive(Clone)]
 pub struct TTHeaderDecoder<D: ZeroCopyDecoder> {
     inner: D,
+    receive_frame: super::DecodeBuffer,
 }
 
 impl<D: ZeroCopyDecoder> TTHeaderDecoder<D> {
     pub fn new(inner: D) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            receive_frame: super::DecodeBuffer::default(),
+        }
     }
 }
 
@@ -89,7 +93,7 @@ where
             // decode ttheader
             decode(cx, bytes)?;
             // set has ttheader flag
-            cx.extensions_mut().insert(HasTTHeader);
+            crate::context::fields::set_header(cx);
         }
         // decode inner
         self.inner.decode(cx, bytes)
@@ -112,20 +116,14 @@ where
                 cx.stats_mut().set_read_size(size + 4);
 
                 reader.consume(4);
-                let mut buffer = BytesMut::with_capacity(size);
-                unsafe {
-                    buffer.set_len(size);
-                }
-                reader.read_exact(&mut buffer[..size]).await?;
+                let mut buffer = self.receive_frame.read(reader, size).await?;
 
                 cx.stats_mut().record_read_end_at();
-
-                let mut buffer = buffer.freeze();
 
                 // decode ttheader
                 decode(cx, &mut buffer)?;
                 // set has ttheader flag
-                cx.extensions_mut().insert(HasTTHeader);
+                crate::context::fields::set_header(cx);
                 // decode inner
                 self.inner.decode(cx, &mut buffer)
             } else {
@@ -147,6 +145,8 @@ pub fn is_ttheader(buf: &[u8]) -> bool {
 pub struct TTHeaderEncoder<E: ZeroCopyEncoder> {
     inner: E,
     inner_size: usize, // used to cache the size
+    dest_address: String,
+    cached_ip: Option<SocketAddr>,
 }
 
 impl<E: ZeroCopyEncoder> TTHeaderEncoder<E> {
@@ -154,6 +154,8 @@ impl<E: ZeroCopyEncoder> TTHeaderEncoder<E> {
         Self {
             inner,
             inner_size: 0,
+            dest_address: String::new(),
+            cached_ip: None,
         }
     }
 }
@@ -170,9 +172,9 @@ where
     ) -> Result<(), ThriftException> {
         let dst = linked_bytes.bytes_mut();
         // only encode ttheader if role is client or server has detected ttheader in decode
-        if cx.rpc_info().role() == Role::Client || cx.extensions().contains::<HasTTHeader>() {
+        if cx.rpc_info().role() == Role::Client || crate::context::fields::has_header(cx) {
             // encode ttheader first
-            encode(cx, dst, self.inner_size)?;
+            encode(cx, dst, self.inner_size, &self.dest_address)?;
         }
         self.inner.encode(cx, linked_bytes, msg)
     }
@@ -185,8 +187,8 @@ where
         let (real_size, malloc_size) = self.inner.size(cx, msg)?;
         self.inner_size = real_size;
         // only calc ttheader size if role is client or server has detected ttheader in decode
-        if cx.rpc_info().role() == Role::Client || cx.extensions().contains::<HasTTHeader>() {
-            let size = encode_size(cx)?;
+        if cx.rpc_info().role() == Role::Client || crate::context::fields::has_header(cx) {
+            let size = encode_size(cx, &mut self.dest_address, &mut self.cached_ip)?;
             Ok((real_size + size, malloc_size + size))
         } else {
             Ok((real_size, malloc_size))
@@ -281,6 +283,7 @@ pub(crate) fn encode<Cx: ThriftContext>(
     cx: &mut Cx,
     dst: &mut BytesMut,
     size: usize,
+    dest_address: &str,
 ) -> Result<(), ThriftException> {
     metainfo::METAINFO.with(|metainfo| {
         let metainfo = metainfo.borrow_mut();
@@ -305,11 +308,8 @@ pub(crate) fn encode<Cx: ThriftContext>(
         }
 
         // protocol_id
-        let protocol_id = cx
-            .extensions()
-            .get::<ProtocolId>()
-            .unwrap_or(&ProtocolId::Binary);
-        dst.put_u8(*protocol_id as u8);
+        let protocol_id = crate::context::fields::protocol(cx);
+        dst.put_u8(protocol_id as u8);
         dst.put_u8(0); // TODO: item.transform_ids_num
 
         // TODO: item.transform_ids
@@ -463,7 +463,8 @@ pub(crate) fn encode<Cx: ThriftContext>(
                 // Config
                 let config = cx.rpc_info().config();
                 if let Some(timeout) = config.rpc_timeout() {
-                    let timeout = timeout.as_millis().to_string();
+                    let mut timeout_buf = itoa::Buffer::new();
+                    let timeout = timeout_buf.format(timeout.as_millis());
                     dst.put_u16(IntMetaKey::RPCTimeout as u16);
                     dst.put_u16(timeout.len() as u16);
                     dst.put_slice(timeout.as_bytes());
@@ -471,7 +472,8 @@ pub(crate) fn encode<Cx: ThriftContext>(
                 }
 
                 if let Some(timeout) = config.connect_timeout() {
-                    let timeout = timeout.as_millis().to_string();
+                    let mut timeout_buf = itoa::Buffer::new();
+                    let timeout = timeout_buf.format(timeout.as_millis());
                     dst.put_u16(IntMetaKey::ConnTimeout as u16);
                     dst.put_u16(timeout.len() as u16);
                     dst.put_slice(timeout.as_bytes());
@@ -480,7 +482,7 @@ pub(crate) fn encode<Cx: ThriftContext>(
 
                 // Caller
                 let caller = cx.rpc_info().caller();
-                let svc = caller.service_name();
+                let svc = caller.service_name_ref();
                 dst.put_u16(IntMetaKey::FromService as u16);
                 dst.put_u16(svc.len() as u16);
                 dst.put_slice(svc.as_bytes());
@@ -494,17 +496,16 @@ pub(crate) fn encode<Cx: ThriftContext>(
                 dst.put_slice(method.as_bytes());
                 int_kv_len += 1;
 
-                let svc = callee.service_name();
+                let svc = callee.service_name_ref();
                 dst.put_u16(IntMetaKey::ToService as u16);
                 dst.put_u16(svc.len() as u16);
                 dst.put_slice(svc.as_bytes());
                 int_kv_len += 1;
 
-                if let Some(addr) = callee.address() {
-                    let addr = addr.to_string();
+                if callee.address.is_some() {
                     dst.put_u16(IntMetaKey::DestAddress as u16);
-                    dst.put_u16(addr.len() as u16);
-                    dst.put_slice(addr.as_bytes());
+                    dst.put_u16(dest_address.len() as u16);
+                    dst.put_slice(dest_address.as_bytes());
                     int_kv_len += 1;
                 }
             }
@@ -559,7 +560,12 @@ pub(crate) fn encode<Cx: ThriftContext>(
 }
 
 // this must be with sync to the encode impl
-pub(crate) fn encode_size<Cx: ThriftContext>(cx: &mut Cx) -> Result<usize, ThriftException> {
+pub(crate) fn encode_size<Cx: ThriftContext>(
+    cx: &mut Cx,
+    dest_address: &mut String,
+    cached_ip: &mut Option<SocketAddr>,
+) -> Result<usize, ThriftException> {
+    // The encoder owns this scratch buffer; size and encode run without an await between them.
     let thrift_cx = cx;
     Ok(metainfo::METAINFO.with(|metainfo| {
         let metainfo = metainfo.borrow_mut();
@@ -702,22 +708,20 @@ pub(crate) fn encode_size<Cx: ThriftContext>(cx: &mut Cx) -> Result<usize, Thrif
                 // Config
                 let config = thrift_cx.rpc_info().config();
                 if let Some(timeout) = config.rpc_timeout() {
-                    let timeout = timeout.as_millis().to_string();
                     len += 2;
                     len += 2;
-                    len += timeout.len();
+                    len += decimal_len(timeout.as_millis());
                 }
 
                 if let Some(timeout) = config.connect_timeout() {
-                    let timeout = timeout.as_millis().to_string();
                     len += 2;
                     len += 2;
-                    len += timeout.len();
+                    len += decimal_len(timeout.as_millis());
                 }
 
                 // Caller
                 let caller = thrift_cx.rpc_info().caller();
-                let svc = caller.service_name();
+                let svc = caller.service_name_ref();
                 len += 2;
                 len += 2;
                 len += svc.len();
@@ -729,16 +733,21 @@ pub(crate) fn encode_size<Cx: ThriftContext>(cx: &mut Cx) -> Result<usize, Thrif
                 len += 2;
                 len += method.len();
 
-                let svc = callee.service_name();
+                let svc = callee.service_name_ref();
                 len += 2;
                 len += 2;
                 len += svc.len();
 
-                if let Some(addr) = callee.address() {
-                    let addr = addr.to_string();
+                if let Some(addr) = &callee.address {
+                    let ip = addr.ip_addr().copied();
+                    if ip.is_none() || ip != *cached_ip {
+                        dest_address.clear();
+                        write!(dest_address, "{addr}").expect("writing to a String cannot fail");
+                        *cached_ip = ip;
+                    }
                     len += 2;
                     len += 2;
-                    len += addr.len();
+                    len += dest_address.len();
                 }
             }
         };
@@ -749,6 +758,10 @@ pub(crate) fn encode_size<Cx: ThriftContext>(cx: &mut Cx) -> Result<usize, Thrif
         len += padding;
         len
     }))
+}
+
+fn decimal_len(value: u128) -> usize {
+    value.checked_ilog10().unwrap_or(0) as usize + 1
 }
 
 pub(crate) fn decode<Cx: ThriftContext>(
@@ -763,7 +776,7 @@ pub(crate) fn decode<Cx: ThriftContext>(
             let header_size = src.get_u16();
             let protocol_id = src.get_u8();
             if let Ok(protocol_id) = ProtocolId::try_from_primitive(protocol_id) {
-                cx.extensions_mut().insert(protocol_id);
+                crate::context::fields::set_protocol(cx, protocol_id);
             } else {
                 return Err(
                     pilota::thrift::new_protocol_exception(
@@ -782,7 +795,11 @@ pub(crate) fn decode<Cx: ThriftContext>(
 
             #[allow(clippy::mutable_key_type)]
             let mut headers = HashMap::new();
-            let mut int_headers = HashMap::new();
+            let role = cx.rpc_info().role();
+            let mut from_service = None;
+            let mut to_service = None;
+            let mut rpc_timeout = None;
+            let mut idl_service_name = None;
             let mut _padding_num = 0usize;
 
             let mut remaining_header_size = (header_size as usize) * 4 - 2 /* protocol_id and transform_ids_num */ - transform_ids_num as usize;
@@ -798,7 +815,6 @@ pub(crate) fn decode<Cx: ThriftContext>(
                     info::INFO_KEY_VALUE => {
                         remaining_header_size -= 2;
                         let kv_size = src.get_u16();
-                        headers.reserve(kv_size as usize);
                         for _ in 0..kv_size {
                             remaining_header_size -= 2;
                             let key_len = src.get_u16();
@@ -810,35 +826,42 @@ pub(crate) fn decode<Cx: ThriftContext>(
                             remaining_header_size -= value_len as usize;
                             let value = src.split_to(value_len as usize);
 
-                            headers.insert(
-                                unsafe { FastStr::from_bytes_unchecked(key) },
-                                unsafe { FastStr::from_bytes_unchecked(value) }
-                            );
+                            let value = unsafe { FastStr::from_bytes_unchecked(value) };
+                            if role == Role::Server && key.as_ref() == HEADER_IDL_SERVICE_NAME.as_bytes() {
+                                idl_service_name = Some(value);
+                            } else {
+                                headers.insert(unsafe { FastStr::from_bytes_unchecked(key) }, value);
+                            }
                         }
                     }
                     info::INFO_INT_KEY_VALUE => {
                         remaining_header_size -= 2;
                         let kv_size = src.get_u16();
-                        int_headers.reserve(kv_size as usize);
 
                         for _ in 0..kv_size {
                             remaining_header_size -= 4;
                             let key = src.get_u16();
                             let value_len = src.get_u16() as usize;
                             remaining_header_size -= value_len;
-                            let value = src.split_to(value_len);
-                            let key = match IntMetaKey::try_from(key) {
-                                Ok(k) => k,
+                            match IntMetaKey::try_from(key) {
+                                Ok(IntMetaKey::FromService) if role == Role::Server => {
+                                    from_service = Some(unsafe { FastStr::from_bytes_unchecked(src.split_to(value_len)) });
+                                }
+                                Ok(IntMetaKey::ToService) if role == Role::Server => {
+                                    to_service = Some(unsafe { FastStr::from_bytes_unchecked(src.split_to(value_len)) });
+                                }
+                                Ok(IntMetaKey::RPCTimeout) if role == Role::Server => {
+                                    let value = src.split_to(value_len);
+                                    rpc_timeout = std::str::from_utf8(&value).ok()
+                                        .and_then(|v| v.parse().ok())
+                                        .map(Duration::from_millis);
+                                }
+                                Ok(_) => src.advance(value_len),
                                 Err(e) => {
+                                    let value = src.split_to(value_len);
                                     tracing::debug!("[VOLO] unknown int header key: {}, value: {:?}, error: {}", key, value, e);
-                                    continue;
-                                },
-                            };
-
-                            int_headers.insert(
-                                key,
-                                unsafe { FastStr::from_bytes_unchecked(value) }
-                            );
+                                }
+                            }
                         }
                     }
 
@@ -857,7 +880,11 @@ pub(crate) fn decode<Cx: ThriftContext>(
                 }
             }
 
-            let role = cx.rpc_info().role();
+            // Most successful replies have only integer metadata. No response-side
+            // state depends on integer fields after protocol validation above.
+            if role == Role::Client && headers.is_empty() {
+                return Ok(());
+            }
             match role {
                 Role::Client => {
                     if let Some(ad) = headers.remove(HEADER_TRANS_REMOTE_ADDR) {
@@ -869,10 +896,11 @@ pub(crate) fn decode<Cx: ThriftContext>(
                             cx.rpc_info_mut().callee_mut().set_address(volo::net::Address::from(addr));
                         }
                     }
-                    if let Some(crrst) = headers.remove(HEADER_CONNECTION_READY_TO_RESET) {
-                        if !crrst.is_empty() {
-                            cx.set_conn_reset_by_ttheader(true);
-                        }
+                    if headers
+                        .remove(HEADER_CONNECTION_READY_TO_RESET)
+                        .is_some_and(|value| !value.is_empty())
+                    {
+                        cx.set_conn_reset_by_ttheader(true);
                     }
 
                     set_biz_error_header(cx, &mut headers);
@@ -887,19 +915,15 @@ pub(crate) fn decode<Cx: ThriftContext>(
                 }
                 Role::Server => {
                     // Extract IDL service name (ISN) for multi-service routing
-                    if let Some(isn) = headers.remove(HEADER_IDL_SERVICE_NAME) {
+                    if let Some(isn) = idl_service_name {
                         cx.set_idl_service_name(isn);
                     }
 
                     // Caller
-                    let from_service = int_headers
-                        .remove_entry(&IntMetaKey::FromService)
-                        .map(|(_, v)| v);
-
                     if let Some(from_service) = from_service {
                         let caller = cx.rpc_info_mut().caller_mut();
                         caller.set_service_name(from_service);
-                        if let Some(ad) = headers.remove(HEADER_TRANS_REMOTE_ADDR) {
+                        if let Some(ad) = (!headers.is_empty()).then(|| headers.remove(HEADER_TRANS_REMOTE_ADDR)).flatten() {
                             let addr = ad.parse::<SocketAddr>();
                             if let Ok(addr) = addr {
                                 caller.set_address(volo::net::Address::from(addr));
@@ -908,19 +932,12 @@ pub(crate) fn decode<Cx: ThriftContext>(
                     }
 
                     // Callee
-                    let to_service = int_headers
-                        .remove_entry(&IntMetaKey::ToService)
-                        .map(|(_, v)| v);
-
                     if let Some(to_service) = to_service {
                         cx.rpc_info_mut().callee_mut().set_service_name(to_service);
                     }
 
                     // Config
-                    if let Some(Ok(rpc_timeout)) = int_headers
-                        .get(&IntMetaKey::RPCTimeout)
-                        .map(|x| x.parse().map(Duration::from_millis))
-                    {
+                    if let Some(rpc_timeout) = rpc_timeout {
                         cx.rpc_info_mut().config_mut().set_rpc_timeout(Some(rpc_timeout));
                     }
 
@@ -992,7 +1009,7 @@ mod tests {
 
     use metainfo::{METAINFO, MetaInfo};
     use pilota::thrift::TMessageType;
-    use volo::context::{RpcCx, RpcInfo};
+    use volo::context::{Context, RpcCx, RpcInfo};
 
     use super::*;
     use crate::context::{ClientContext, ServerContext, ServerCxInner};
@@ -1000,6 +1017,76 @@ mod tests {
     #[test]
     fn test_idl_service_name_constant() {
         assert_eq!(HEADER_IDL_SERVICE_NAME, "isn");
+    }
+
+    #[tokio::test]
+    async fn client_header_fields_and_sizes_survive_encoder_reuse() {
+        METAINFO.scope(RefCell::new(MetaInfo::default()), async {
+            let addresses = vec![
+                Some(volo::net::Address::from("127.0.0.1:8080".parse::<SocketAddr>().unwrap())),
+                None,
+                Some(volo::net::Address::from("[2001:db8::1]:65535".parse::<SocketAddr>().unwrap())),
+                Some(volo::net::Address::from(SocketAddr::V6(std::net::SocketAddrV6::new("fe80::1".parse().unwrap(), 80, 0, 3)))),
+            ];
+            #[cfg(target_family = "unix")]
+            let addresses = {
+                let mut addresses = addresses;
+                for path in ["/tmp/volo-header.sock", ""] {
+                    addresses.push(Some(volo::net::Address::from(std::os::unix::net::SocketAddr::from_pathname(path).unwrap())));
+                }
+                #[cfg(target_os = "linux")]
+                addresses.push(Some(volo::net::Address::from(<std::os::unix::net::SocketAddr as std::os::linux::net::SocketAddrExt>::from_abstract_name(b"volo\0\xff").unwrap())));
+                addresses
+            };
+            let timeouts = [
+                (None, None),
+                (Some(Duration::ZERO), Some(Duration::ZERO)),
+                (Some(Duration::from_millis(9)), Some(Duration::from_millis(10))),
+                (Some(Duration::from_millis(99)), Some(Duration::from_millis(100))),
+                (Some(Duration::MAX), Some(Duration::MAX)),
+            ];
+            let (mut encoder, _) = MakeTTHeaderCodec::new(super::super::framed::MakeFramedCodec::new(super::super::thrift::MakeThriftCodec::default())).make_codec();
+            for address in addresses {
+                for (rpc_timeout, connect_timeout) in timeouts {
+                    let mut cx = ClientContext::new(1, RpcInfo::with_role(Role::Client), TMessageType::Call);
+                    cx.rpc_info_mut().set_method("Unary".into());
+                    cx.rpc_info_mut().callee_mut().set_service_name("Echo".into());
+                    cx.rpc_info_mut().callee_mut().address = address.clone();
+                    cx.rpc_info_mut().config_mut().set_rpc_timeout(rpc_timeout);
+                    cx.rpc_info_mut().config_mut().set_connect_timeout(connect_timeout);
+                    let msg = ThriftMessage::mk_client_msg(&cx, Bytes::from_static(&[0]));
+                    let (real_size, malloc_size) = encoder.size(&mut cx, &msg).unwrap();
+                    let mut linked = LinkedBytes::new();
+                    linked.reserve(malloc_size);
+                    encoder.encode(&mut cx, &mut linked, msg).unwrap();
+                    let mut wire = linked.bytes_mut().clone().freeze();
+                    assert_eq!(wire.len(), real_size);
+                    assert_eq!(wire.get_u32() as usize + 4, real_size);
+                    assert_eq!(wire.get_u16(), TT_HEADER_MAGIC);
+                    assert_eq!(wire.get_u16(), 0);
+                    assert_eq!(wire.get_i32(), 1);
+                    let header_len = wire.get_u16() as usize * 4;
+                    let mut header = wire.split_to(header_len);
+                    assert_eq!(header.get_u8(), 0);
+                    assert_eq!(header.get_u8(), 0);
+                    assert_eq!(header.get_u8(), info::INFO_INT_KEY_VALUE);
+                    let mut actual = Vec::new();
+                    for _ in 0..header.get_u16() {
+                        let key = header.get_u16();
+                        let len = header.get_u16() as usize;
+                        actual.push((key, header.split_to(len).to_vec()));
+                    }
+                    let mut expected = vec![(16, b"3".to_vec())];
+                    if let Some(t) = rpc_timeout { expected.push((12, t.as_millis().to_string().into_bytes())); }
+                    if let Some(t) = connect_timeout { expected.push((17, t.as_millis().to_string().into_bytes())); }
+                    expected.extend([(3, Vec::new()), (9, b"Unary".to_vec()), (6, b"Echo".to_vec())]);
+                    if let Some(a) = &address { expected.push((11, a.to_string().into_bytes())); }
+                    assert_eq!(actual, expected);
+                    assert!(header.iter().all(|b| *b == 0));
+                    assert_eq!(wire.get_u32() as usize, wire.len());
+                }
+            }
+        }).await;
     }
 
     /// Regression test: when a biz error is the only string KV content, `encode_size` used to
@@ -1025,9 +1112,10 @@ mod tests {
                     }
                     cx.stats_mut().set_biz_error(err);
 
-                    let size = encode_size(&mut cx).unwrap();
+                    let mut dest_address = String::new();
+                    let size = encode_size(&mut cx, &mut dest_address, &mut None).unwrap();
                     let mut dst = BytesMut::new();
-                    encode(&mut cx, &mut dst, 0).unwrap();
+                    encode(&mut cx, &mut dst, 0, &dest_address).unwrap();
                     assert_eq!(size, dst.len(), "with_extra = {with_extra}");
 
                     // The header must still carry the biz error to the client.

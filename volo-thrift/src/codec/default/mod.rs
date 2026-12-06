@@ -29,10 +29,10 @@
 //! [Framed]: https://github.com/apache/thrift/blob/master/doc/specs/thrift-rpc.md#framed-vs-unframed-transport
 use std::future::Future;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use linkedbytes::LinkedBytes;
 use pilota::thrift::ThriftException;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, Interest};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest};
 use volo::{net::ext::AsyncExt, util::buf_reader::BufReader};
 
 use self::{framed::MakeFramedCodec, thrift::MakeThriftCodec, ttheader::MakeTTHeaderCodec};
@@ -43,6 +43,58 @@ pub mod framed;
 pub mod multiservice;
 pub mod thrift;
 pub mod ttheader;
+
+/// Independent receive storage. A returned Bytes can outlive the decoder or
+/// subsequent reads; only storage no longer owned by a response is reclaimed.
+#[derive(Default)]
+struct DecodeBuffer {
+    buffer: BytesMut,
+}
+
+impl Clone for DecodeBuffer {
+    fn clone(&self) -> Self {
+        // A cloned decoder starts with its own connection-local scratch space.
+        Self::default()
+    }
+}
+
+impl DecodeBuffer {
+    async fn read<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut BufReader<R>,
+        size: usize,
+    ) -> std::io::Result<Bytes> {
+        // Retention is bounded independently of accepted frame sizes. Larger
+        // frames retain the existing one-shot allocation behavior.
+        const MAX_RETAINED: usize = framed::DEFAULT_MAX_FRAME_SIZE as usize;
+        let mut temporary;
+        let buffer = if size <= MAX_RETAINED {
+            self.buffer.clear();
+            if !self.buffer.try_reclaim(size) {
+                self.buffer = BytesMut::with_capacity(size);
+            }
+            &mut self.buffer
+        } else {
+            temporary = BytesMut::with_capacity(size);
+            &mut temporary
+        };
+        let mut limited = reader.take(size as u64);
+        while buffer.len() < size {
+            match limited.read_buf(buffer).await {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "early eof",
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(buffer.split().freeze())
+    }
+}
 
 #[cfg(feature = "shmipc")]
 const SHMIPC_DECODE_BUFFER_CAPACITY: usize = 512;
@@ -160,15 +212,17 @@ impl<E: ZeroCopyEncoder, W: AsyncWrite + AsyncExt + Unpin + Send + Sync + 'stati
                 cx.stats_mut().record_encode_end_at();
             });
         if write_result.is_ok() {
-            cx.stats_mut().record_encode_end_at();
             // encode end is also write start
-            cx.stats_mut().record_write_start_at();
+            cx.stats_mut().record_encode_end_write_start();
 
-            write_result = self
-                .linked_bytes
-                .write_all_vectored(&mut self.writer)
-                .await
-                .map_err(Into::into);
+            // Small messages are contiguous. Only assemble iovecs when the
+            // protocol inserted separate zero-copy segments.
+            write_result = if self.linked_bytes.iter_list().next().is_none() {
+                self.writer.write_all(self.linked_bytes.bytes()).await
+            } else {
+                self.linked_bytes.write_all_vectored(&mut self.writer).await
+            }
+            .map_err(Into::into);
         }
         if write_result.is_ok() {
             write_result = self.writer.flush().await.map_err(Into::into);
@@ -261,8 +315,7 @@ impl<D: ZeroCopyDecoder, R: AsyncRead + AsyncExt + Unpin + Send + Sync + 'static
         }
 
         let start = std::time::Instant::now();
-        cx.stats_mut().record_decode_start_at();
-        cx.stats_mut().record_read_start_at();
+        cx.stats_mut().record_decode_start_read_start();
 
         tracing::trace!(
             "[VOLO] codec decode message received: {:?}",
@@ -390,6 +443,123 @@ mod tests {
 
     use super::*;
     use crate::ThriftMessage;
+
+    #[tokio::test]
+    async fn receive_storage_preserves_read_exact_interrupted_retry() {
+        struct Reader<'a> {
+            bytes: &'a [u8],
+            calls: usize,
+            error: io::ErrorKind,
+        }
+        impl AsyncRead for Reader<'_> {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                out: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                self.calls += 1;
+                if self.calls == 2 {
+                    return Poll::Ready(Err(io::Error::from(self.error)));
+                }
+                let n = self.bytes.len().min(out.remaining()).min(4);
+                out.put_slice(&self.bytes[..n]);
+                self.bytes = &self.bytes[n..];
+                Poll::Ready(Ok(()))
+            }
+        }
+        for kind in [io::ErrorKind::Interrupted, io::ErrorKind::BrokenPipe] {
+            let payload = b"prefix and remaining payload";
+            let mut reader = BufReader::new(Reader {
+                bytes: payload,
+                calls: 0,
+                error: kind,
+            });
+            let mut cache = DecodeBuffer::default();
+            let result = cache.read(&mut reader, payload.len()).await;
+            if kind == io::ErrorKind::Interrupted {
+                assert_eq!(result.unwrap().as_ref(), payload);
+            } else {
+                assert_eq!(result.unwrap_err().kind(), kind);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn receive_storage_reuses_only_released_frames_and_copies_from_reader() {
+        let mut cache = DecodeBuffer::default();
+        for size in [0, 1, 1024, 65536, 524288, 1048576 + 19] {
+            let mut input = vec![0x5a; size];
+            let first = cache
+                .read(&mut BufReader::new(input.as_slice()), size)
+                .await
+                .unwrap();
+            let first_ptr = first.as_ptr();
+            input.fill(0xa5);
+            assert!(first.iter().all(|v| *v == 0x5a));
+            let second = cache
+                .read(&mut BufReader::new(input.as_slice()), size)
+                .await
+                .unwrap();
+            assert!(second.iter().all(|v| *v == 0xa5));
+            if size != 0 {
+                assert_ne!(first_ptr, second.as_ptr());
+            }
+            assert!(first.iter().all(|v| *v == 0x5a));
+            let second_ptr = second.as_ptr();
+            drop(second);
+            let third = cache
+                .read(&mut BufReader::new(input.as_slice()), size)
+                .await
+                .unwrap();
+            if size != 0 {
+                assert_eq!(second_ptr, third.as_ptr());
+            }
+            drop(cache);
+            assert!(first.iter().all(|v| *v == 0x5a));
+            assert!(third.iter().all(|v| *v == 0xa5));
+            cache = DecodeBuffer::default();
+        }
+        let large = vec![0x37; framed::DEFAULT_MAX_FRAME_SIZE as usize + 1];
+        let frame = cache
+            .read(&mut BufReader::new(large.as_slice()), large.len())
+            .await
+            .unwrap();
+        assert_eq!(frame.as_ref(), large);
+        assert_eq!(cache.buffer.capacity(), 0);
+    }
+
+    #[tokio::test]
+    async fn receive_storage_recovers_after_partial_eof_and_canceled_read() {
+        use tokio::io::AsyncWriteExt;
+
+        let mut cache = DecodeBuffer::default();
+        let held = cache
+            .read(&mut BufReader::new(&b"previous"[..]), 8)
+            .await
+            .unwrap();
+        let error = cache
+            .read(&mut BufReader::new(&b"short"[..]), 8)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        let (mut sender, receiver) = tokio::io::duplex(8);
+        sender.write_all(b"part").await.unwrap();
+        let mut reader = BufReader::new(receiver);
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(10),
+                cache.read(&mut reader, 8)
+            )
+            .await
+            .is_err()
+        );
+        let next = cache
+            .read(&mut BufReader::new(&b"complete"[..]), 8)
+            .await
+            .unwrap();
+        assert_eq!(next.as_ref(), b"complete");
+        assert_eq!(held.as_ref(), b"previous");
+    }
 
     #[test]
     fn test_mk_codec() {
