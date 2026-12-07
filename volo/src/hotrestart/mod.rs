@@ -143,20 +143,19 @@ impl HotRestart {
             if child_path.exists() {
                 std::fs::remove_file(child_path.as_path()).unwrap();
             }
-            if let Ok(child_sock) = UnixDatagram::bind(child_path.as_path()) {
-                if let Ok(()) = child_sock.connect(self.parent_sock_path.get().unwrap().as_path()) {
-                    // now child
-                    tracing::info!(
-                        "hot_restart child initialize, sock_dir_path: {:?}, server_listener_num: \
-                         {}",
-                        sock_dir_path,
-                        server_listener_num
-                    );
-                    *state = HotRestartState::ChildInitialized;
-                    let mut domain_sock = self.domain_sock.lock().await;
-                    *domain_sock = Some(child_sock);
-                    return Ok(());
-                }
+            if let Ok(child_sock) = UnixDatagram::bind(child_path.as_path())
+                && let Ok(()) = child_sock.connect(self.parent_sock_path.get().unwrap().as_path())
+            {
+                // now child
+                tracing::info!(
+                    "hot_restart child initialize, sock_dir_path: {:?}, server_listener_num: {}",
+                    sock_dir_path,
+                    server_listener_num
+                );
+                *state = HotRestartState::ChildInitialized;
+                let mut domain_sock = self.domain_sock.lock().await;
+                *domain_sock = Some(child_sock);
+                return Ok(());
             }
         }
 
@@ -167,10 +166,10 @@ impl HotRestart {
             server_listener_num
         );
         *state = HotRestartState::ParentInitialized;
-        if let Some(path) = self.parent_sock_path.get() {
-            if path.exists() {
-                std::fs::remove_file(path.as_path()).unwrap();
-            }
+        if let Some(path) = self.parent_sock_path.get()
+            && path.exists()
+        {
+            std::fs::remove_file(path.as_path()).unwrap();
         }
 
         let domain_sock = UnixDatagram::bind(self.parent_sock_path.get().unwrap().as_path())?;
@@ -378,10 +377,10 @@ impl HotRestart {
                         let mut child_sock = self.domain_sock.lock().await;
                         *child_sock = None;
                     }
-                    if let Some(path) = self.parent_sock_path.get() {
-                        if path.exists() {
-                            std::fs::remove_file(path.as_path()).unwrap();
-                        }
+                    if let Some(path) = self.parent_sock_path.get()
+                        && path.exists()
+                    {
+                        std::fs::remove_file(path.as_path()).unwrap();
                     }
 
                     let parent_sock_buf = self.parent_sock_path.get().unwrap().clone();

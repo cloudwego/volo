@@ -110,6 +110,13 @@ impl<R: AsyncRead> BufReader<R> {
         }
     }
 
+    pub(crate) fn with_capacity_and_prefix(capacity: usize, inner: R, prefix: &[u8]) -> Self {
+        let mut reader = Self::with_capacity(capacity.max(prefix.len()), inner);
+        reader.buf[..prefix.len()].copy_from_slice(prefix);
+        reader.len = prefix.len();
+        reader
+    }
+
     /// Gets a reference to the underlying reader.
     ///
     /// It is inadvisable to directly read from the underlying reader.
@@ -231,7 +238,13 @@ impl<R: AsyncRead> AsyncBufRead for BufReader<R> {
 
     fn consume(self: Pin<&mut Self>, amt: usize) {
         let me = self.project();
-        *me.pos = cmp::min(*me.pos + amt, *me.len);
+        *me.pos = cmp::min(me.pos.saturating_add(amt), *me.len);
+        // With no unread bytes the next socket read can use the entire buffer.
+        // Appending at the old end repeatedly splits whole frames at an artificial boundary.
+        if *me.pos == *me.len {
+            *me.pos = 0;
+            *me.len = 0;
+        }
     }
 }
 
@@ -359,6 +372,19 @@ mod tests {
         assert_eq!(reader.cap, 8);
         assert_eq!(reader.pos, 0);
         assert_eq!(reader.len, 6);
+    }
+
+    #[tokio::test]
+    async fn full_refill_after_consuming_a_frame() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut peer, socket) = tokio::io::duplex(16);
+        let mut reader = BufReader::with_capacity(8, socket);
+        for _ in 0..4 {
+            peer.write_all(b"abcdef").await.unwrap();
+            assert_eq!(reader.fill_buf_at_least(1).await.unwrap(), b"abcdef");
+            reader.consume(6);
+        }
     }
 
     #[tokio::test]

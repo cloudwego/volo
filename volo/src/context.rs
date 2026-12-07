@@ -1,7 +1,9 @@
 use std::fmt::Debug;
 
+mod metainfo_scope;
 pub use metainfo::MetaInfo;
 use metainfo::{FastStrMap, TypeMap};
+pub use metainfo_scope::MetaInfoScope;
 
 use super::net::Address;
 use crate::FastStr;
@@ -48,24 +50,8 @@ pub struct RpcCx<I, Config: Reusable + Default> {
     pub extensions: Extensions,
 }
 
-#[derive(Default, Debug)]
-pub struct Extensions(TypeMap);
-
-impl std::ops::Deref for Extensions {
-    type Target = TypeMap;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl std::ops::DerefMut for Extensions {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
+mod deferred;
+pub use deferred::{ExtensionBuffer, Extensions};
 
 pub trait Context {
     type Config: Reusable + Default + Send + Debug;
@@ -135,8 +121,14 @@ where
         Self {
             rpc_info: ri,
             inner,
-            extensions: Extensions(TypeMap::with_capacity(DEFAULT_MAP_CAPACITY)),
+            extensions: Extensions::from_map(TypeMap::with_capacity(DEFAULT_MAP_CAPACITY)),
         }
+    }
+
+    #[doc(hidden)]
+    pub fn with_extension_buffer<T: ExtensionBuffer>(mut self) -> Self {
+        self.extensions = self.extensions.with_buffer::<T>();
+        self
     }
 
     #[inline]

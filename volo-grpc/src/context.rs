@@ -5,7 +5,33 @@ use paste::paste;
 pub use volo::context::*;
 use volo::newtype_impl_context;
 
-use crate::codec::compression::CompressionEncoding;
+use crate::codec::{CodecLimits, compression::CompressionEncoding};
+
+/// An absolute RPC deadline on the local monotonic clock.
+///
+/// Store this in request extensions when a relative timeout is received, so
+/// middleware and downstream calls cannot restart the budget after queueing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Deadline(tokio::time::Instant);
+
+impl Deadline {
+    pub fn new(instant: tokio::time::Instant) -> Self {
+        Self(instant)
+    }
+
+    pub fn instant(self) -> tokio::time::Instant {
+        self.0
+    }
+
+    pub fn remaining(self) -> Duration {
+        self.0
+            .saturating_duration_since(tokio::time::Instant::now())
+    }
+
+    pub fn is_expired(self) -> bool {
+        self.0 <= tokio::time::Instant::now()
+    }
+}
 
 macro_rules! stat_impl {
     ($t: ident) => {
@@ -157,6 +183,9 @@ pub struct Config {
 
     pub(crate) accept_compressions: Option<Vec<CompressionEncoding>>,
     pub(crate) send_compressions: Option<Vec<CompressionEncoding>>,
+    pub(crate) codec_limits: Option<CodecLimits>,
+    pub(crate) unsafe_codec: Option<bool>,
+    pub(crate) stream_hook: Option<crate::streaming::HookFactory>,
 }
 
 impl Reusable for Config {
@@ -165,6 +194,9 @@ impl Reusable for Config {
         self.connect_timeout = None;
         self.read_timeout = None;
         self.write_timeout = None;
+        self.codec_limits = None;
+        self.unsafe_codec = None;
+        self.stream_hook = None;
         if let Some(v) = self.accept_compressions.as_mut() {
             v.clear();
         }
@@ -176,6 +208,15 @@ impl Reusable for Config {
 
 impl Config {
     pub fn merge(&mut self, other: Self) {
+        if other.unsafe_codec.is_some() {
+            self.unsafe_codec = other.unsafe_codec;
+        }
+        if other.stream_hook.is_some() {
+            self.stream_hook = other.stream_hook;
+        }
+        if let Some(limits) = other.codec_limits {
+            self.codec_limits = Some(limits);
+        }
         if let Some(t) = other.rpc_timeout {
             self.rpc_timeout = Some(t);
         }
@@ -201,6 +242,24 @@ impl Config {
         self.rpc_timeout
     }
 
+    /// Whether this configuration enables the optimized Thrift encoder (enabled by default with
+    /// `unsafe-codec`).
+    pub fn unsafe_codec(&self) -> bool {
+        cfg!(feature = "unsafe-codec") && self.unsafe_codec.unwrap_or(true)
+    }
+
+    pub fn set_unsafe_codec(&mut self, enabled: Option<bool>) {
+        self.unsafe_codec = enabled;
+    }
+
+    pub fn codec_limits(&self) -> Option<CodecLimits> {
+        self.codec_limits
+    }
+
+    pub fn set_codec_limits(&mut self, limits: Option<CodecLimits>) {
+        self.codec_limits = limits;
+    }
+
     /// Sets the rpc timeout.
     ///
     /// This can be set both by the client builder and the CallOpt.
@@ -212,5 +271,28 @@ impl Config {
     #[inline]
     pub fn rpc_timeout_or_default(&self) -> Duration {
         self.rpc_timeout.unwrap_or(DEFAULT_RPC_TIMEOUT)
+    }
+}
+
+#[cfg(test)]
+mod codec_config_tests {
+    use super::*;
+
+    #[test]
+    fn codec_default_survives_merge_and_explicit_disable_until_context_reuse() {
+        let mut config = Config::default();
+        assert_eq!(config.unsafe_codec(), cfg!(feature = "unsafe-codec"));
+        let mut disabled = Config::default();
+        disabled.set_unsafe_codec(Some(false));
+        config.merge(disabled);
+        config.merge(Config::default());
+        assert!(!config.unsafe_codec());
+        config.clear();
+        assert_eq!(config.unsafe_codec(), cfg!(feature = "unsafe-codec"));
+        config.set_unsafe_codec(Some(true));
+        assert_eq!(config.unsafe_codec(), cfg!(feature = "unsafe-codec"));
+        config.set_unsafe_codec(Some(false));
+        config.set_unsafe_codec(None);
+        assert_eq!(config.unsafe_codec(), cfg!(feature = "unsafe-codec"));
     }
 }

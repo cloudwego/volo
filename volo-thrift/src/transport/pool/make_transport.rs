@@ -34,6 +34,16 @@ where
     MT: UnaryService<K>,
     MT::Response: Poolable + Send + 'static,
 {
+    pub(crate) fn native(inner: MT, cfg: Option<super::Config>) -> Self
+    where
+        K: Sync,
+    {
+        Self {
+            inner,
+            pool: Pool::native(cfg),
+        }
+    }
+
     pub fn new(inner: MT, cfg: Option<super::Config>) -> Self {
         Self {
             inner,
@@ -53,7 +63,6 @@ where
     type Error = crate::ClientError;
 
     async fn call(&self, kv: (K, Ver)) -> Result<Self::Response, Self::Error> {
-        let mt = self.inner.clone();
-        self.pool.get(kv.0, kv.1, mt).await
+        self.pool.get_with(kv.0, kv.1, || self.inner.clone()).await
     }
 }

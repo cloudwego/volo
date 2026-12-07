@@ -8,7 +8,7 @@
 //! The candidate walk lives only here; both the pingpong and multiplex clients delegate to
 //! `TransportAcquirer::acquire` and keep only their protocol-specific send / EOF / reuse logic.
 
-use std::{fmt::Write as _, io, sync::Arc};
+use std::{borrow::BorrowMut, fmt::Write as _, io, sync::Arc};
 
 use motore::service::UnaryService;
 use volo::{context::Context, net::Address};
@@ -16,7 +16,7 @@ use volo::{context::Context, net::Address};
 use crate::{
     ClientError,
     context::ClientContext,
-    transport::pool::{Config, Key, Poolable, Pooled, PooledMakeTransport, Ver},
+    transport::pool::{Borrowed, Config, Poolable, Pooled, PooledMakeTransport, Ver},
 };
 
 /// An ordered plan of transport addresses to try for a single request.
@@ -99,35 +99,56 @@ impl SelectedTransport {
     }
 }
 
+/// A direct stream may use its transport by value. A pooled connection may
+/// keep that same transport in a stable allocation across many checkouts.
+pub(crate) trait NativeMaker: UnaryService<Address> {
+    type Transport;
+
+    #[cfg(feature = "shmipc")]
+    fn make_direct(
+        &self,
+        target: Address,
+    ) -> impl std::future::Future<Output = Result<Self::Transport, Self::Error>> + Send;
+}
+
 /// A leased transport, either owned directly (shmipc, which manages its own stream pool) or checked
 /// out from the outer connection [`Pool`](crate::transport::pool::Pool).
-pub(crate) enum TransportLease<K: Key, T: Poolable> {
+pub(crate) enum TransportLease<'a, M: NativeMaker>
+where
+    M::Response: Poolable,
+{
     /// A transport that bypasses the outer pool. Used for shmipc, whose `SessionManager` already
     /// pools streams; the caller is responsible for stream reuse via the shmipc helper.
     #[cfg(feature = "shmipc")]
-    Direct(T),
+    Direct(M::Transport),
     /// A transport checked out from the outer pool, keyed by its real address.
-    Pooled(Pooled<K, T>),
+    Pooled(Pooled<Address, M::Response>),
+    Borrowed(Borrowed<'a, Address, M::Response>),
 }
 
-impl<K: Key, T: Poolable> TransportLease<K, T> {
+impl<M: NativeMaker> TransportLease<'_, M>
+where
+    M::Response: Poolable + BorrowMut<M::Transport>,
+{
     /// Shared access for protocols whose `send` takes `&self` (multiplex), and for the pingpong
     /// shmipc helper reuse path.
     #[cfg(any(feature = "shmipc", feature = "multiplex"))]
-    pub(crate) fn transport(&self) -> &T {
+    pub(crate) fn transport(&self) -> &M::Transport {
         match self {
             #[cfg(feature = "shmipc")]
             TransportLease::Direct(t) => t,
-            TransportLease::Pooled(p) => p.as_ref(),
+            TransportLease::Pooled(p) => std::borrow::Borrow::borrow(p.as_ref()),
+            TransportLease::Borrowed(p) => std::borrow::Borrow::borrow(&p.value),
         }
     }
 
     /// Exclusive access for protocols whose `send` takes `&mut self` (pingpong).
-    pub(crate) fn transport_mut(&mut self) -> &mut T {
+    pub(crate) fn transport_mut(&mut self) -> &mut M::Transport {
         match self {
             #[cfg(feature = "shmipc")]
             TransportLease::Direct(t) => t,
-            TransportLease::Pooled(p) => p.as_mut(),
+            TransportLease::Pooled(p) => p.as_mut().borrow_mut(),
+            TransportLease::Borrowed(p) => p.value.borrow_mut(),
         }
     }
 
@@ -140,24 +161,31 @@ impl<K: Key, T: Poolable> TransportLease<K, T> {
             #[cfg(feature = "shmipc")]
             TransportLease::Direct(_t) => {}
             TransportLease::Pooled(p) => p.reuse().await,
+            TransportLease::Borrowed(p) => p.reuse().await,
         }
     }
 }
 
 /// The result of a successful [`TransportAcquirer::acquire`]: a leased transport ready to `send`.
-pub(crate) struct AcquiredTransport<K: Key, T: Poolable> {
-    lease: TransportLease<K, T>,
+pub(crate) struct AcquiredTransport<'a, M: NativeMaker>
+where
+    M::Response: Poolable,
+{
+    lease: TransportLease<'a, M>,
 }
 
-impl<K: Key, T: Poolable> AcquiredTransport<K, T> {
+impl<M: NativeMaker> AcquiredTransport<'_, M>
+where
+    M::Response: Poolable + BorrowMut<M::Transport>,
+{
     /// Shared access to the underlying transport.
     #[cfg(any(feature = "shmipc", feature = "multiplex"))]
-    pub(crate) fn transport(&self) -> &T {
+    pub(crate) fn transport(&self) -> &M::Transport {
         self.lease.transport()
     }
 
     /// Exclusive access to the underlying transport.
-    pub(crate) fn transport_mut(&mut self) -> &mut T {
+    pub(crate) fn transport_mut(&mut self) -> &mut M::Transport {
         self.lease.transport_mut()
     }
 
@@ -167,69 +195,32 @@ impl<K: Key, T: Poolable> AcquiredTransport<K, T> {
     }
 }
 
-/// Resolved candidate source for a single request: either the per-request [`DialPlan`] or a single
-/// address fast path derived from `callee.address()`.
-enum ResolvedPlan {
-    /// No `DialPlan` in the context: dial the single callee address.
-    Single(Address),
-    /// A per-request `DialPlan` from the context extensions.
-    Plan(DialPlan),
-}
-
-impl ResolvedPlan {
-    fn len(&self) -> usize {
-        match self {
-            ResolvedPlan::Single(_) => 1,
-            ResolvedPlan::Plan(plan) => plan.attempts.len(),
-        }
-    }
-
-    fn candidate(&self, idx: usize) -> &Address {
-        match self {
-            ResolvedPlan::Single(addr) => addr,
-            ResolvedPlan::Plan(plan) => &plan.attempts[idx],
-        }
-    }
-}
-
-/// Resolves the candidate source for this request.
-///
-/// The `callee.address()` contract is enforced by the caller before this is invoked; here we only
-/// validate that a context `DialPlan` (if any) agrees with the already-read `target`.
-fn resolve_dial_plan(cx: &ClientContext, target: &Address) -> Result<ResolvedPlan, ClientError> {
-    match cx.extensions().get::<DialPlan>() {
-        Some(plan) => {
-            if plan.primary() != target {
-                return Err(ClientError::Transport(
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "DialPlan primary ({}) does not match callee address ({target})",
-                            plan.primary(),
-                        ),
-                    )
-                    .into(),
-                ));
-            }
-            // Cloning only bumps the Arc refcount; ends the borrow of `cx` immediately.
-            Ok(ResolvedPlan::Plan(plan.clone()))
-        }
-        None => Ok(ResolvedPlan::Single(target.clone())),
-    }
-}
-
 fn restore_plan_primary_for_retry(cx: &mut ClientContext, selected: &SelectedTransport) {
     let current = cx.rpc_info().callee().address();
-    let primary = cx.extensions().get::<DialPlan>().and_then(|plan| {
-        // `acquire` rewrites callee.address to the selected candidate. Only undo that internal
-        // rewrite when the address still matches the previous selection; an address explicitly
-        // changed by the caller must continue through the normal mismatch validation below.
-        (current.as_ref() == Some(selected.address())).then(|| plan.primary().clone())
-    });
+    let primary = cx
+        .extensions()
+        .published()
+        .and_then(|m| m.get::<DialPlan>())
+        .and_then(|plan| {
+            // `acquire` rewrites callee.address to the selected candidate. Only undo that internal
+            // rewrite when the address still matches the previous selection; an address explicitly
+            // changed by the caller must continue through the normal mismatch validation below.
+            (current.as_ref() == Some(selected.address())).then(|| plan.primary().clone())
+        });
 
     if let Some(primary) = primary {
         cx.rpc_info_mut().callee_mut().set_address(primary);
     }
+}
+
+fn unsupported_multiplex() -> ClientError {
+    ClientError::Transport(
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "shmipc does not support multiplex",
+        )
+        .into(),
+    )
 }
 
 fn missing_address_error(cx: &ClientContext) -> ClientError {
@@ -274,8 +265,8 @@ where
 
 impl<MT> TransportAcquirer<MT>
 where
-    MT: UnaryService<Address> + Send + Sync + Clone + 'static,
-    MT::Response: Poolable + Send + 'static,
+    MT: NativeMaker + Send + Sync + Clone + 'static,
+    MT::Response: Poolable + BorrowMut<MT::Transport> + Send + 'static,
     MT::Error: Into<ClientError> + Send,
 {
     /// Builds an acquirer from a maker and an optional pool config.
@@ -283,14 +274,14 @@ where
         #[cfg(feature = "shmipc")]
         {
             Self {
-                pooled: PooledMakeTransport::new(direct.clone(), pool_cfg),
+                pooled: PooledMakeTransport::native(direct.clone(), pool_cfg),
                 direct,
             }
         }
         #[cfg(not(feature = "shmipc"))]
         {
             Self {
-                pooled: PooledMakeTransport::new(direct, pool_cfg),
+                pooled: PooledMakeTransport::native(direct, pool_cfg),
             }
         }
     }
@@ -304,12 +295,12 @@ where
         &self,
         cx: &mut ClientContext,
         ver: Ver,
-    ) -> Result<AcquiredTransport<Address, MT::Response>, ClientError> {
+    ) -> Result<AcquiredTransport<'_, MT>, ClientError> {
         // A retry layer may reuse this context after send/decode fails. A previous acquire may have
         // rewritten callee.address to a fallback, so restore the plan primary before validating and
         // walking candidates again. Then clear the stale selection so a fully failed retry cannot
         // be reported as the previous success's transport; it is re-inserted below on success.
-        if let Some(selected) = cx.extensions_mut().remove::<SelectedTransport>() {
+        if let Some(selected) = crate::context::fields::take_selected(cx) {
             restore_plan_primary_for_retry(cx, &selected);
         }
 
@@ -320,17 +311,65 @@ where
             .address()
             .ok_or_else(|| missing_address_error(cx))?;
 
-        // Resolve candidates and validate any context plan; this ends the borrow of `cx`.
-        let resolved = resolve_dial_plan(cx, &target)?;
+        if let Some(plan) = cx
+            .extensions()
+            .published()
+            .and_then(|m| m.get::<DialPlan>())
+        {
+            if plan.primary() != &target {
+                return Err(ClientError::Transport(
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "DialPlan primary ({}) does not match callee address ({target})",
+                            plan.primary(),
+                        ),
+                    )
+                    .into(),
+                ));
+            }
+            let plan = plan.clone();
+            // Keep the fallback walk and its diagnostics out of the single-target call future.
+            return Box::pin(self.acquire_plan(cx, plan, ver)).await;
+        }
 
         cx.stats.record_make_transport_start_at();
+        let lease = match self.acquire_candidate(target, ver).await {
+            Ok(Some(lease)) => lease,
+            Ok(None) => {
+                tracing::debug!(
+                    attempt = 0,
+                    candidate = ?cx.rpc_info().callee().address,
+                    "[VOLO] dial plan skipped candidate: shmipc does not support multiplex"
+                );
+                return Err(unsupported_multiplex());
+            }
+            Err(mut error) => {
+                error.append_msg(", dial plan exhausted");
+                return Err(error);
+            }
+        };
 
-        let n = resolved.len();
+        cx.stats.record_make_transport_end_at();
+        // Only the explicit plan walker rewrites the callee, and acquire_candidate
+        // never receives the context. Its address is still the original pool key.
+        let selected = cx.rpc_info().callee().address().expect("validated callee");
+        crate::context::fields::set_selected(cx, SelectedTransport::new(selected, 0));
+        Ok(AcquiredTransport { lease })
+    }
+
+    async fn acquire_plan(
+        &self,
+        cx: &mut ClientContext,
+        plan: DialPlan,
+        ver: Ver,
+    ) -> Result<AcquiredTransport<'_, MT>, ClientError> {
+        cx.stats.record_make_transport_start_at();
+        let n = plan.attempts.len();
         let mut last_err: Option<ClientError> = None;
         let mut summary = String::new();
 
-        for attempt in 0..n {
-            let candidate = resolved.candidate(attempt).clone();
+        for (attempt, candidate) in plan.attempts().enumerate() {
             // Point the callee at the address we are about to dial, so metrics/errors reflect the
             // real attempt. The borrow ends before the `await` below.
             cx.rpc_info_mut()
@@ -356,8 +395,10 @@ where
                             "[VOLO] dial plan fell back to a later candidate"
                         );
                     }
-                    cx.extensions_mut()
-                        .insert(SelectedTransport::new(candidate, attempt));
+                    crate::context::fields::set_selected(
+                        cx,
+                        SelectedTransport::new(candidate.clone(), attempt),
+                    );
                     return Ok(AcquiredTransport { lease });
                 }
                 Ok(None) => {
@@ -413,26 +454,17 @@ where
 
         // No candidate succeeded. `make_transport_end_at` stays unset to preserve the existing
         // "never acquired a transport" semantics.
-        if let ResolvedPlan::Plan(plan) = &resolved {
-            // No SelectedTransport is inserted on failure, so a retry cannot rely on the recovery
-            // at the start of `acquire`. Restore the primary now to keep the context reusable.
-            cx.rpc_info_mut()
-                .callee_mut()
-                .set_address(plan.primary().clone());
-        }
+        // A failed retry must start from the primary again.
+        cx.rpc_info_mut()
+            .callee_mut()
+            .set_address(plan.primary().clone());
         match last_err {
             Some(mut e) => {
                 e.append_msg(&format!(", dial plan exhausted{summary}"));
                 Err(e)
             }
             // Every candidate was skipped: a multiplex plan containing only shmipc candidates.
-            None => Err(ClientError::Transport(
-                io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "shmipc does not support multiplex",
-                )
-                .into(),
-            )),
+            None => Err(unsupported_multiplex()),
         }
     }
 
@@ -444,14 +476,14 @@ where
         &self,
         candidate: Address,
         ver: Ver,
-    ) -> Result<Option<TransportLease<Address, MT::Response>>, ClientError> {
+    ) -> Result<Option<TransportLease<'_, MT>>, ClientError> {
         #[cfg(feature = "shmipc")]
         if candidate.is_shmipc() {
             return match ver {
                 // shmipc bypasses the outer pool: its SessionManager already pools streams.
                 Ver::PingPong => self
                     .direct
-                    .call(candidate)
+                    .make_direct(candidate)
                     .await
                     .map(|t| Some(TransportLease::Direct(t)))
                     .map_err(Into::into),
@@ -460,6 +492,11 @@ where
             };
         }
 
+        if MT::Response::EXCLUSIVE
+            && let Some(lease) = self.pooled.pool.borrow_idle(&candidate).await
+        {
+            return Ok(Some(TransportLease::Borrowed(lease)));
+        }
         self.pooled
             .call((candidate, ver))
             .await
@@ -560,6 +597,18 @@ mod tests {
         /// Replaces the set of addresses that will fail on subsequent dials.
         fn set_fail(&self, fail: impl IntoIterator<Item = Address>) {
             *self.fail.lock().unwrap() = fail.into_iter().collect();
+        }
+    }
+
+    impl super::NativeMaker for MockMaker {
+        type Transport = MockTransport;
+        #[cfg(feature = "shmipc")]
+        fn make_direct(
+            &self,
+            address: Address,
+        ) -> impl std::future::Future<Output = Result<Self::Transport, Self::Error>> + Send
+        {
+            self.call(address)
         }
     }
 

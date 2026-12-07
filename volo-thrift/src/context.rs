@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Local};
 use paste::paste;
@@ -17,20 +17,20 @@ macro_rules! stat_impl {
             /// This is unstable now and may be changed in the future.
             #[inline]
             pub fn $t(&self) -> Option<DateTime<Local>> {
-                self.$t
+                self.$t.map(DateTime::<Local>::from)
             }
 
             /// This is unstable now and may be changed in the future.
             #[doc(hidden)]
             #[inline]
             pub fn [<set_$t>](&mut self, t: DateTime<Local>) {
-                self.$t = Some(t)
+                self.$t = Some(t.into())
             }
 
             /// This is unstable now and may be changed in the future.
             #[inline]
             pub fn [<record_ $t>](&mut self) {
-                self.$t = Some(Local::now())
+                self.$t = Some(SystemTime::now())
             }
         }
     };
@@ -62,15 +62,15 @@ impl ServerTransportInfo {
 #[derive(Debug, Default, Clone)]
 pub struct CommonStats {
     // if there's a length-prefixed transport, we can get the read time
-    read_start_at: Option<DateTime<Local>>,
-    read_end_at: Option<DateTime<Local>>,
+    read_start_at: Option<SystemTime>,
+    read_end_at: Option<SystemTime>,
 
-    decode_start_at: Option<DateTime<Local>>,
-    decode_end_at: Option<DateTime<Local>>,
-    encode_start_at: Option<DateTime<Local>>,
-    encode_end_at: Option<DateTime<Local>>,
-    write_start_at: Option<DateTime<Local>>,
-    write_end_at: Option<DateTime<Local>>,
+    decode_start_at: Option<SystemTime>,
+    decode_end_at: Option<SystemTime>,
+    encode_start_at: Option<SystemTime>,
+    encode_end_at: Option<SystemTime>,
+    write_start_at: Option<SystemTime>,
+    write_end_at: Option<SystemTime>,
 
     // size
     read_size: Option<usize>, /* only applicable to length-prefixed transport such as TTHeader
@@ -90,6 +90,26 @@ impl CommonStats {
     stat_impl!(encode_end_at);
     stat_impl!(write_start_at);
     stat_impl!(write_end_at);
+
+    /// Record the end of encoding and the start of writing with a single clock
+    /// read; the codec performs both at the same point.
+    #[doc(hidden)]
+    #[inline]
+    pub fn record_encode_end_write_start(&mut self) {
+        let now = SystemTime::now();
+        self.encode_end_at = Some(now);
+        self.write_start_at = Some(now);
+    }
+
+    /// Record the start of decoding and of reading the message body with a
+    /// single clock read; the decoder performs both at the same point.
+    #[doc(hidden)]
+    #[inline]
+    pub fn record_decode_start_read_start(&mut self) {
+        let now = SystemTime::now();
+        self.decode_start_at = Some(now);
+        self.read_start_at = Some(now);
+    }
 
     #[inline]
     pub fn read_size(&self) -> Option<usize> {
@@ -132,8 +152,8 @@ impl CommonStats {
 /// This is unstable now and may be changed in the future.
 #[derive(Debug, Default, Clone)]
 pub struct ServerStats {
-    process_start_at: Option<DateTime<Local>>,
-    process_end_at: Option<DateTime<Local>>,
+    process_start_at: Option<SystemTime>,
+    process_end_at: Option<SystemTime>,
 }
 
 impl ServerStats {
@@ -150,8 +170,8 @@ impl ServerStats {
 /// This is unstable now and may be changed in the future.
 #[derive(Debug, Default, Clone)]
 pub struct ClientStats {
-    make_transport_start_at: Option<DateTime<Local>>,
-    make_transport_end_at: Option<DateTime<Local>>,
+    make_transport_start_at: Option<SystemTime>,
+    make_transport_end_at: Option<SystemTime>,
 }
 
 impl ClientStats {
@@ -195,6 +215,7 @@ pub struct ClientCxInner {
 
 #[derive(Debug, Clone, Default)]
 pub struct ServerCxInner {
+    pub(crate) unframed: bool,
     pub seq_id: Option<i32>,
     pub req_msg_type: Option<TMessageType>,
     pub msg_type: Option<TMessageType>,
@@ -208,24 +229,33 @@ pub struct ServerCxInner {
 }
 
 #[derive(Debug)]
-pub struct ClientContext(pub(crate) RpcCx<ClientCxInner, Config>);
+pub struct ClientContext(
+    pub(crate) Box<RpcCx<ClientCxInner, Config>>,
+    pub(crate) crate::client::future_storage::FutureStorage,
+);
 
 newtype_impl_context!(ClientContext, Config, 0);
 
 impl ClientContext {
     #[inline]
     pub fn new(seq_id: i32, ri: RpcInfo<Config>, msg_type: TMessageType) -> Self {
-        Self(RpcCx::new(
-            ri,
-            ClientCxInner {
-                seq_id,
-                message_type: msg_type,
-                transport: PooledTransport { should_reuse: true },
-                idl_service_name: None,
-                stats: ClientStats::default(),
-                common_stats: CommonStats::default(),
-            },
-        ))
+        Self(
+            Box::new(
+                RpcCx::new(
+                    ri,
+                    ClientCxInner {
+                        seq_id,
+                        message_type: msg_type,
+                        transport: PooledTransport { should_reuse: true },
+                        idl_service_name: None,
+                        stats: ClientStats::default(),
+                        common_stats: CommonStats::default(),
+                    },
+                )
+                .with_extension_buffer::<fields::Fields>(),
+            ),
+            Default::default(),
+        )
     }
 
     #[inline]
@@ -236,8 +266,8 @@ impl ClientContext {
         self.idl_service_name = None;
         self.stats.reset();
         self.common_stats.reset();
-        // self.0 is RpcCx, this reset will clear rpcinfo and extension
-        self.0.reset(self.0.inner.clone());
+        self.0.rpc_info.clear();
+        self.0.extensions.clear();
     }
 }
 
@@ -263,24 +293,30 @@ thread_local! {
     pub static CLIENT_CONTEXT_CACHE: std::cell::RefCell<Vec<ClientContext>> = std::cell::RefCell::new(Vec::with_capacity(128));
 }
 
-thread_local! {
-    pub(crate) static SERVER_CONTEXT_CACHE: std::cell::RefCell<Vec<ServerContext>> = std::cell::RefCell::new(Vec::with_capacity(128));
-}
-
 #[derive(Debug)]
 pub struct ServerContext(pub(crate) RpcCx<ServerCxInner, Config>);
 
 impl Default for ServerContext {
     #[inline]
     fn default() -> Self {
-        Self(RpcCx::new(
-            RpcInfo::with_role(Role::Server),
-            Default::default(),
-        ))
+        Self(
+            RpcCx::new(RpcInfo::with_role(Role::Server), ServerCxInner::default())
+                .with_extension_buffer::<fields::Fields>(),
+        )
     }
 }
 
 newtype_impl_context!(ServerContext, Config, 0);
+
+/// Whether the codec recorded the Apache Compact protocol for this request.
+///
+/// Reads the buffered protocol fields without publishing the extension map,
+/// so multi-service dispatch does not materialize it on every request.
+#[doc(hidden)]
+#[inline]
+pub fn protocol_is_compact(cx: &mut impl Context) -> bool {
+    fields::has_compact(cx)
+}
 
 impl std::ops::Deref for ServerContext {
     type Target = RpcCx<ServerCxInner, Config>;
@@ -299,6 +335,9 @@ impl std::ops::DerefMut for ServerContext {
 }
 
 pub trait ThriftContext: volo::context::Context<Config = Config> + Send + 'static {
+    #[doc(hidden)]
+    fn set_unframed(&mut self) {}
+
     fn encode_conn_reset(&self) -> bool;
     fn set_conn_reset_by_ttheader(&mut self, reset: bool);
     fn handle_decoded_msg_ident(&mut self, ident: &TMessageIdentifier);
@@ -366,6 +405,10 @@ impl ThriftContext for ClientContext {
 }
 
 impl ThriftContext for ServerContext {
+    fn set_unframed(&mut self) {
+        self.unframed = true;
+    }
+
     #[inline]
     fn encode_conn_reset(&self) -> bool {
         self.transport.is_conn_reset()
@@ -420,16 +463,27 @@ const DEFAULT_READ_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Config {
+    pub(crate) unsafe_codec: Option<bool>,
     rpc_timeout: Option<Duration>,
     connect_timeout: Option<Duration>,
     read_write_timeout: Option<Duration>,
 }
 
 impl Config {
+    /// Whether to use the optional optimized Binary codec (enabled by default with `unsafe-codec`).
+    pub fn unsafe_codec(&self) -> bool {
+        cfg!(feature = "unsafe-codec") && self.unsafe_codec.unwrap_or(true)
+    }
+
+    pub fn set_unsafe_codec(&mut self, enabled: Option<bool>) {
+        self.unsafe_codec = enabled;
+    }
+
     #[inline]
     pub fn new() -> Self {
         Self {
             rpc_timeout: None,
+            unsafe_codec: None,
             connect_timeout: None,
             read_write_timeout: None,
         }
@@ -488,6 +542,9 @@ impl Config {
 
     #[inline]
     pub fn merge(&mut self, other: Self) {
+        if other.unsafe_codec.is_some() {
+            self.unsafe_codec = other.unsafe_codec;
+        }
         if let Some(t) = other.rpc_timeout {
             self.rpc_timeout = Some(t);
         }
@@ -503,6 +560,7 @@ impl Config {
 impl Reusable for Config {
     fn clear(&mut self) {
         self.rpc_timeout = None;
+        self.unsafe_codec = None;
         self.connect_timeout = None;
         self.read_write_timeout = None;
     }
@@ -510,6 +568,10 @@ impl Reusable for Config {
 
 impl ::volo::client::Apply<ClientContext> for CallOpt {
     type Error = crate::ClientError;
+
+    fn rpc_timeout(&self) -> Option<Duration> {
+        self.config.rpc_timeout()
+    }
 
     #[inline]
     fn apply(self, cx: &mut ClientContext) -> Result<(), Self::Error> {
@@ -552,3 +614,28 @@ mod tests {
         println!("{ri:?}");
     }
 }
+
+#[cfg(test)]
+mod codec_config_tests {
+    use super::*;
+
+    #[test]
+    fn codec_default_survives_merge_and_explicit_disable_until_context_reuse() {
+        let mut config = Config::default();
+        assert_eq!(config.unsafe_codec(), cfg!(feature = "unsafe-codec"));
+        let mut disabled = Config::default();
+        disabled.set_unsafe_codec(Some(false));
+        config.merge(disabled);
+        config.merge(Config::default());
+        assert!(!config.unsafe_codec());
+        config.clear();
+        assert_eq!(config.unsafe_codec(), cfg!(feature = "unsafe-codec"));
+        config.set_unsafe_codec(Some(true));
+        assert_eq!(config.unsafe_codec(), cfg!(feature = "unsafe-codec"));
+        config.set_unsafe_codec(Some(false));
+        config.set_unsafe_codec(None);
+        assert_eq!(config.unsafe_codec(), cfg!(feature = "unsafe-codec"));
+    }
+}
+
+pub(crate) mod fields;

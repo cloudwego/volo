@@ -1,19 +1,19 @@
 use std::{
     cell::RefCell,
+    future::Future,
     sync::{Arc, atomic::Ordering},
 };
 
 use metainfo::MetaInfo;
 use motore::service::Service;
 use pilota::thrift::ThriftException;
-use tokio::sync::futures::Notified;
 use tracing::*;
 use volo::{net::Address, volo_unreachable};
 
 use crate::{
     DummyMessage, EntryMessage, ServerError, ThriftMessage,
     codec::{Decoder, Encoder},
-    context::{SERVER_CONTEXT_CACHE, ServerContext, ThriftContext},
+    context::{ServerContext, ThriftContext},
     protocol::TMessageType,
     server_error_to_application_exception, thrift_exception_to_application_exception,
     tracing::SpanProvider,
@@ -22,14 +22,48 @@ use crate::{
 
 #[allow(clippy::too_many_arguments)]
 pub async fn serve<Svc, Req, Resp, E, D, SP>(
-    mut encoder: E,
-    mut decoder: D,
-    notified: Notified<'_>,
+    encoder: E,
+    decoder: D,
+    notified: impl Future<Output = ()>,
     exit_mark: Arc<std::sync::atomic::AtomicBool>,
     service: &Svc,
     stat_tracer: Arc<[crate::server::TraceFn]>,
     peer_addr: Option<Address>,
     span_provider: SP,
+) where
+    Svc: Service<ServerContext, Req, Response = Resp>,
+    Svc::Error: Into<ServerError>,
+    Req: EntryMessage,
+    Resp: EntryMessage,
+    E: Encoder,
+    D: Decoder,
+    SP: SpanProvider,
+{
+    serve_with_codec(
+        encoder,
+        decoder,
+        notified,
+        exit_mark,
+        service,
+        stat_tracer,
+        peer_addr,
+        span_provider,
+        Default::default(),
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn serve_with_codec<Svc, Req, Resp, E, D, SP>(
+    mut encoder: E,
+    mut decoder: D,
+    notified: impl Future<Output = ()>,
+    exit_mark: Arc<std::sync::atomic::AtomicBool>,
+    service: &Svc,
+    stat_tracer: Arc<[crate::server::TraceFn]>,
+    peer_addr: Option<Address>,
+    span_provider: SP,
+    unsafe_codec: Option<bool>,
 ) where
     Svc: Service<ServerContext, Req, Response = Resp>,
     Svc::Error: Into<ServerError>,
@@ -45,17 +79,16 @@ pub async fn serve<Svc, Req, Resp, E, D, SP>(
         .scope(RefCell::new(MetaInfo::default()), async {
             #[cfg(feature = "shmipc")]
             let helper = decoder.shmipc_helper();
+            // A serial connection can reuse the same request context in place.
+            let mut cx = ServerContext::default();
             loop {
-                // new context
-                let mut cx = SERVER_CONTEXT_CACHE.with(|cache| {
-                    let mut cache = cache.borrow_mut();
-                    cache.pop().unwrap_or_default()
-                });
+                cx.rpc_info.config_mut().set_unsafe_codec(unsafe_codec);
                 if let Some(peer_addr) = &peer_addr {
                     cx.rpc_info.caller_mut().set_address(peer_addr.clone());
                 }
 
                 let msg = tokio::select! {
+                    biased;
                     _ = &mut notified => {
                         tracing::trace!(
                             "[VOLO] close conn by notified, peer_addr: {:?}",
@@ -146,21 +179,23 @@ pub async fn serve<Svc, Req, Resp, E, D, SP>(
                             }
                             cx.msg_type = Some(TMessageType::Exception);
                             cx.set_conn_reset_by_ttheader(true);
-                            if !matches!(e, ThriftException::Transport(_)) {
+                            if !matches!(e, ThriftException::Transport(_))
+                                && cx.req_msg_type != Some(TMessageType::OneWay)
+                            {
                                 let msg = ThriftMessage::mk_server_resp(
                                     &cx,
                                     Err::<DummyMessage, _>(
                                         thrift_exception_to_application_exception(e),
                                     ),
                                 );
-                                if let Err(e) = encoder.encode(&mut cx, msg).await {
-                                    if should_log(&e) {
-                                        error!(
-                                            "[VOLO] server send error error: {:?}, cx: {:?}, \
-                                             peer_addr: {:?}",
-                                            e, cx, peer_addr
-                                        );
-                                    }
+                                if let Err(e) = encoder.encode(&mut cx, msg).await
+                                    && should_log(&e)
+                                {
+                                    error!(
+                                        "[VOLO] server send error error: {:?}, cx: {:?}, \
+                                         peer_addr: {:?}",
+                                        e, cx, peer_addr
+                                    );
                                 }
                             }
                             stat_tracer.iter().for_each(|f| f(&cx));
@@ -174,13 +209,7 @@ pub async fn serve<Svc, Req, Resp, E, D, SP>(
                     });
 
                     span_provider.leave_serve(&cx);
-                    SERVER_CONTEXT_CACHE.with(|cache| {
-                        let mut cache = cache.borrow_mut();
-                        if cache.len() < cache.capacity() {
-                            cx.reset(Default::default());
-                            cache.push(cx);
-                        }
-                    });
+                    cx.reset(Default::default());
                     Ok(())
                 }
                 .instrument(serve_span)
