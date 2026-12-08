@@ -76,6 +76,9 @@ sonic-rs = { workspace = true, optional = true }
 # cookie support
 cookie = { workspace = true, optional = true, features = ["percent-encode"] }
 cookie_store = { workspace = true, optional = true }
+# Require RUSTSEC-2026-0009's fixed version of time or later for cookie, even
+# when Cargo's MSRV fallback resolves for other workspace crates using Rust 1.85.
+time = { workspace = true, optional = true }
 
 # multipart optional
 multer = { workspace = true, optional = true }
@@ -142,7 +145,7 @@ form = ["__serde", "dep:serde_urlencoded"]
 json = ["__serde", "dep:sonic-rs"]
 json-utf8-lossy = ["json", "sonic-rs/utf8_lossy"] # json feature
 
-cookie = ["dep:cookie", "dep:cookie_store"]
+cookie = ["dep:cookie", "dep:cookie_store", "dep:time"]
 multipart = ["dep:multer", "dep:mime_guess", "dep:rand"]
 ws = ["dep:tungstenite", "dep:tokio-tungstenite"]
 

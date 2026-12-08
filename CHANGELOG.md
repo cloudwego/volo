@@ -42,3 +42,45 @@ The `^0.5` version range permits volo-http 0.5.8 once it is published, but users
 must update their lockfile and satisfy the Rust and configuration requirements
 above. This change prepares the HTTP release; it does not publish crates or tags,
 and does not schedule a volo-grpc release.
+
+## Workspace dependency security updates
+
+Raise the minimum versions of direct dependencies with available security fixes,
+and refresh the affected transitive dependencies in `Cargo.lock`. This includes
+anyhow, bytes, cookie, h2, rand, rustls, serde_json, Tokio, url, webpki-roots, and
+zstd, as well as the AWS-LC, OpenSSL, compression, and shared-memory dependency
+chains. Updating hyper and futures-util also removes the unmaintained pin-utils
+dependency from the workspace lockfile.
+
+- **git2 0.20 → 0.21** fixes RUSTSEC-2026-0008, RUSTSEC-2026-0183, and
+  RUSTSEC-2026-0184 in the build tools. Volo's public signatures do not expose
+  git2 types. Applications downcasting a build error from `anyhow::Error` to
+  `git2::Error` must use git2 0.21 for the concrete error type to match.
+- **time 0.3.47** fixes RUSTSEC-2026-0009. The HTTP `cookie` feature explicitly
+  requires this minimum because cookie and cookie_store otherwise permit older
+  versions, and Cargo's MSRV fallback can select a vulnerable version when
+  resolving the mixed Rust 1.85/1.88 workspace. This dependency remains optional
+  and does not enable additional time features. HTTP already requires Rust 1.88.
+- **Tokio 1.53.3** is the minimum for RUSTSEC-2026-0386: the alternative fix in
+  1.51.6 is followed by affected 1.52.x–1.53.2 versions, so a `^1.51.6` constraint
+  would still admit vulnerable releases.
+- Security fixes can change behavior: url 2.5.9 changes nested `blob:` URL origin
+  handling (RUSTSEC-2026-0592), and webpki-roots 1.0.12 includes the emSign root
+  distrust (RUSTSEC-2026-0381).
+- Correct the HTTP CLI template to request `default-server`. The obsolete
+  `default_server` feature made Cargo resolve volo-http 0.2.14 instead of the
+  current HTTP crate, retaining the old Hickory dependency in generated projects.
+  Existing generated projects need their manifest and lockfile updated separately.
+
+Downstream applications must update and audit their own lockfiles. Published
+libraries carry their direct version constraints, not this workspace's complete
+lockfile; transitive fixes must also be present in the application's resolved
+graph. Updates to other workspace crates require their own releases before
+registry consumers receive them. No additional crate release is prepared here.
+
+The full workspace lockfile still contains the Salsa 0.23 unsoundness advisory
+(RUSTSEC-2026-0308) through pilota-build, and unmaintained-package advisories for
+chrono, humantime, paste, rustls-pemfile, and unsafe-libyaml. Salsa requires a
+separate Pilota adaptation; replacing the unmaintained dependencies is outside
+this update. Lockfile membership includes optional dependencies and does not by
+itself establish runtime reachability or exploitability.
