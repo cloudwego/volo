@@ -1,12 +1,12 @@
 [package]
 name = "volo-http"
-version = "0.5.7"
+version = "0.5.8"
 edition.workspace = true
 homepage.workspace = true
 repository.workspace = true
 license.workspace = true
 authors.workspace = true
-rust-version.workspace = true
+rust-version = "1.88"
 description = "HTTP framework implementation of volo."
 documentation = "https://docs.rs/volo-http"
 readme = "README.md"

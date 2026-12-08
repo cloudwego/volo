@@ -487,14 +487,14 @@ impl Status {
         trailers: Option<&HeaderMap>,
         status_code: http::StatusCode,
     ) -> Result<(), Option<Self>> {
-        if let Some(trailers) = trailers {
-            if let Some(status) = Self::from_header_map(trailers) {
-                return if status.code() == Code::Ok {
-                    Ok(())
-                } else {
-                    Err(status.into())
-                };
-            }
+        if let Some(trailers) = trailers
+            && let Some(status) = Self::from_header_map(trailers)
+        {
+            return if status.code() == Code::Ok {
+                Ok(())
+            } else {
+                Err(status.into())
+            };
         }
         trace!("[VOLO] trailers missing grpc-status");
         let code = match status_code {
