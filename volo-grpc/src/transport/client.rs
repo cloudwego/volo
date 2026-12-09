@@ -159,15 +159,13 @@ where
             req.headers_mut()
                 .insert(ENCODING_HEADER, send_compression.into_header_value());
         }
-        if let Some(accept_compressions) = accept_compressions {
-            if !accept_compressions.is_empty() {
-                if let Some(header_value) =
-                    accept_compressions[0].into_accept_encoding_header_value(accept_compressions)
-                {
-                    req.headers_mut()
-                        .insert(ACCEPT_ENCODING_HEADER, header_value);
-                }
-            }
+        if let Some(accept_compressions) = accept_compressions
+            && !accept_compressions.is_empty()
+            && let Some(header_value) =
+                accept_compressions[0].into_accept_encoding_header_value(accept_compressions)
+        {
+            req.headers_mut()
+                .insert(ACCEPT_ENCODING_HEADER, header_value);
         }
         cx.stats.record_make_transport_start_at();
 
@@ -184,10 +182,10 @@ where
         let status_code = resp.status();
         let headers = resp.headers();
 
-        if let Some(status) = Status::from_header_map(headers) {
-            if status.code() != Code::Ok {
-                return Err(status);
-            }
+        if let Some(status) = Status::from_header_map(headers)
+            && status.code() != Code::Ok
+        {
+            return Err(status);
         }
         let path = cx.rpc_info.method();
         let rpc_config = cx.rpc_info.config();

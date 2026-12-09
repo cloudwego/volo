@@ -110,19 +110,19 @@ fn duration_to_grpc_timeout(duration: Duration) -> String {
     let nanos = duration.subsec_nanos();
 
     if nanos == 0 {
-        if secs % 3600 == 0 {
+        if secs.is_multiple_of(3600) {
             let hrs = secs / 3600;
             format!("{hrs}H")
-        } else if secs % 60 == 0 {
+        } else if secs.is_multiple_of(60) {
             let mins = secs / 60;
             format!("{mins}M")
         } else {
             format!("{secs}S")
         }
-    } else if secs == 0 && nanos % 1_000_000 == 0 {
+    } else if secs == 0 && nanos.is_multiple_of(1_000_000) {
         let millis = nanos / 1_000_000;
         format!("{millis}m")
-    } else if secs == 0 && nanos % 1_000 == 0 {
+    } else if secs == 0 && nanos.is_multiple_of(1_000) {
         let micros = nanos / 1_000;
         format!("{micros}u")
     } else if secs == 0 {
