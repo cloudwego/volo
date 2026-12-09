@@ -4514,7 +4514,7 @@ dependencies = [
 
 [[package]]
 name = "volo-http"
-version = "0.5.8"
+version = "0.6.0"
 dependencies = [
  "ahash",
  "async-broadcast",

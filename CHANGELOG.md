@@ -1,6 +1,6 @@
 # Unreleased
 
-## volo-http 0.5.8: Hickory security update
+## volo-http 0.6.0: Hickory security update
 
 Upgrade the shared Hickory resolver dependency to 0.26.4. This also requires a
 corresponding DNS adapter update in volo-grpc. The resolved Hickory resolver,
@@ -10,7 +10,7 @@ RUSTSEC-2026-0532, and RUSTSEC-2026-0549 on this dependency path.
 
 ### Compatibility and migration
 
-This security patch includes compatibility changes:
+This minor release includes breaking changes from the 0.5 series:
 
 - **Rust 1.88 or later is required by volo-http and volo-grpc**, replacing their
   previous Rust 1.85 requirement. Other workspace crates retain their existing
@@ -38,10 +38,13 @@ This security patch includes compatibility changes:
 HTTP DNS remains part of the `client` feature. No additional DNS, DNSSEC, or
 encrypted-DNS feature is enabled by this update.
 
-The `^0.5` version range permits volo-http 0.5.8 once it is published, but users
-must update their lockfile and satisfy the Rust and configuration requirements
-above. This change prepares the HTTP release; it does not publish crates or tags,
-and does not schedule a volo-grpc release.
+The `^0.5` version range does not permit volo-http 0.6.0. Downstream crates must
+explicitly change their dependency requirement to `0.6` (or `^0.6`), satisfy the
+Rust and configuration requirements above, and then update their lockfile.
+Applications receiving volo-http through another crate must first adopt a
+version of that crate which accepts volo-http 0.6; `cargo update` alone cannot
+cross the 0.5 compatibility boundary. This change prepares the HTTP release; it
+does not publish crates or tags, and does not schedule a volo-grpc release.
 
 ## Workspace dependency security updates
 
