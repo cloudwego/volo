@@ -29,6 +29,9 @@ fn rustls_crypto_provider() -> rustls::crypto::CryptoProvider {
 
     #[cfg(all(feature = "rustls-ring", not(feature = "rustls-aws-lc-rs")))]
     {
+        // The ring backend offers no post-quantum key exchange, which is what rustls deprecated
+        // this provider for; selecting `rustls-ring` opts into that.
+        #[allow(deprecated)]
         return rustls::crypto::ring::default_provider();
     }
 
