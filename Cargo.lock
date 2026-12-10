@@ -4401,7 +4401,7 @@ dependencies = [
 
 [[package]]
 name = "volo-build"
-version = "0.12.4"
+version = "0.12.5"
 dependencies = [
  "ahash",
  "anyhow",
@@ -4430,7 +4430,7 @@ dependencies = [
 
 [[package]]
 name = "volo-cli"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -4468,7 +4468,7 @@ dependencies = [
 
 [[package]]
 name = "volo-grpc"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "anyhow",
  "async-broadcast",
@@ -4514,7 +4514,7 @@ dependencies = [
 
 [[package]]
 name = "volo-http"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "ahash",
  "async-broadcast",
@@ -4574,7 +4574,7 @@ version = "0.12.0"
 
 [[package]]
 name = "volo-thrift"
-version = "0.12.7"
+version = "0.12.8"
 dependencies = [
  "ahash",
  "anyhow",
