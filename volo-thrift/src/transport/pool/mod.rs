@@ -269,13 +269,11 @@ impl<K: Key, T: Poolable + Send + 'static> Pool<K, T> {
                             break;
                         }
 
-                        while let Some(entry) = list.pop_front() {
-                            // TODO: Actually, since the `idle` list is pushed to the end always,
-                            // that would imply that if *this* entry is expired, then anything
-                            // "earlier" in the list would *have* to be expired also... Right?
-                            //
-                            // In that case, we could just break out of the loop and drop the
-                            // whole list...
+                        // Reuse the most recently returned connection. Taking the
+                        // oldest rotates traffic through every idle connection, so
+                        // none of them expires and the pool stays at its historical
+                        // peak size.
+                        while let Some(entry) = list.pop_back() {
                             if expiration.expires(entry.idle_at) {
                                 tracing::trace!("[VOLO] removing expired connection for {:?}", key);
                                 continue;
@@ -355,8 +353,16 @@ impl<K: Key, T: Poolable + Send + 'static> Pool<K, T> {
             Either::Left((Ok(v), fut)) => {
                 // check the make transport future has started
                 if fut.started() {
-                    // complete the make transport and put into pool
-                    tokio::spawn(fut);
+                    // Complete the dial in the background. For Unique (PingPong)
+                    // connections `pooled()` does not insert into the pool, so the
+                    // established connection must be returned via `reuse()` here;
+                    // dropping it would close it and leave a client-side TIME_WAIT
+                    // socket.
+                    tokio::spawn(async move {
+                        if let Ok(pooled) = fut.await {
+                            pooled.reuse().await;
+                        }
+                    });
                 }
                 // get connection from pool
                 Ok(self.reuse(&key, v))
@@ -479,6 +485,14 @@ impl<K: Key, T: Poolable> Drop for Checkout<K, T> {
             if let Ok(mut pool) = self.pool.inner.lock() {
                 if let Some(waiters) = pool.waiters.get_mut(&self.key) {
                     waiters.remove(self.waiter.1);
+                }
+                // A connection may have been sent to this waiter after its last
+                // poll (e.g. the dial won the race in `Pool::get`). Drain it back
+                // into the pool instead of closing it. The connection was health
+                // checked right before it was sent, and consumers re-check
+                // `reusable()` at checkout, so a sync `put` here is safe.
+                if let Ok(conn) = self.waiter.0.try_recv() {
+                    pool.put(self.key.clone(), conn);
                 }
             }
         }
@@ -736,5 +750,368 @@ impl<K: Key, T: Poolable> Future for IdleTask<K, T> {
             }
             return Poll::Ready(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    use motore::service::UnaryService;
+    use tokio::sync::Semaphore;
+
+    use super::{Pool, Poolable, Ver};
+
+    /// A poolable transport tagged with the number of the dial that produced it (0: put there by
+    /// the test).
+    struct Transport(usize);
+
+    impl Poolable for Transport {
+        async fn reusable(&self) -> bool {
+            true
+        }
+    }
+
+    /// A maker whose dials block until the test hands out a permit, so the test decides when a
+    /// dial that races a pool waiter completes.
+    #[derive(Clone)]
+    struct GatedMaker {
+        gate: Arc<Semaphore>,
+        dials: Arc<AtomicUsize>,
+    }
+
+    impl UnaryService<u8> for GatedMaker {
+        type Response = Transport;
+        type Error = crate::ClientError;
+
+        async fn call(&self, _key: u8) -> Result<Transport, crate::ClientError> {
+            let dial = self.dials.fetch_add(1, Ordering::SeqCst) + 1;
+            self.gate.acquire().await.unwrap().forget();
+            Ok(Transport(dial))
+        }
+    }
+
+    async fn wait_until(mut condition: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !condition() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("condition not met in time");
+    }
+
+    /// A dial that loses the race against a connection returned to the pool is completed in the
+    /// background; its connection must end up in the pool rather than be dropped.
+    #[tokio::test]
+    async fn dial_that_loses_the_race_is_returned_to_the_pool() {
+        let pool: Pool<u8, Transport> = Pool::new(None);
+        let maker = GatedMaker {
+            gate: Arc::new(Semaphore::new(0)),
+            dials: Arc::new(AtomicUsize::new(0)),
+        };
+
+        // No idle connection: the request registers as a waiter and starts a dial, which blocks.
+        let racing = tokio::spawn({
+            let pool = pool.clone();
+            let maker = maker.clone();
+            async move { pool.get(1, Ver::PingPong, maker).await }
+        });
+        wait_until(|| maker.dials.load(Ordering::SeqCst) == 1).await;
+
+        // A connection is returned to the pool first, so the waiter wins the race.
+        pool.inner.lock().unwrap().put(1, Transport(0));
+        let won = racing.await.unwrap().unwrap();
+        assert_eq!(won.as_ref().0, 0);
+
+        // The losing dial completes in the background and its connection becomes idle.
+        maker.gate.add_permits(1);
+        wait_until(|| {
+            pool.inner
+                .lock()
+                .unwrap()
+                .idle
+                .get(&1)
+                .is_some_and(|idle| idle.len() == 1)
+        })
+        .await;
+
+        // The next request is served by that connection without another dial.
+        let next = tokio::time::timeout(
+            Duration::from_secs(5),
+            pool.get(1, Ver::PingPong, maker.clone()),
+        )
+        .await
+        .expect("a pooled connection must be handed out without dialing")
+        .unwrap();
+        assert_eq!(next.as_ref().0, 1);
+        assert_eq!(maker.dials.load(Ordering::SeqCst), 1);
+    }
+
+    /// A connection delivered to a waiter whose checkout is dropped without being polled again
+    /// (e.g. the dial won the race) must be drained back into the pool, not dropped.
+    #[tokio::test]
+    async fn dropped_checkout_returns_delivered_connection_to_the_pool() {
+        let pool: Pool<u8, Transport> = Pool::new(None);
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let token = {
+            let mut inner = pool.inner.lock().unwrap();
+            inner.waiters.entry(1).or_default().insert(tx)
+        };
+        let checkout = pool.checkout(1, (rx, token));
+
+        // A connection is handed to the waiter, so it is not in the idle list...
+        pool.inner.lock().unwrap().put(1, Transport(0));
+        assert!(!pool.inner.lock().unwrap().idle.contains_key(&1));
+
+        // ...and the checkout is dropped without receiving it.
+        drop(checkout);
+        let delivered: Vec<usize> = pool
+            .inner
+            .lock()
+            .unwrap()
+            .idle
+            .get(&1)
+            .map(|idle| idle.iter().map(|entry| entry.inner.0).collect())
+            .unwrap_or_default();
+        assert_eq!(delivered, vec![0]);
+    }
+}
+
+/// Losing dials must be health checked before re-pooling, and must not leak
+/// when the pool is gone.
+#[cfg(test)]
+mod losing_dial_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use tokio::sync::Notify;
+
+    use super::*;
+
+    struct Conn {
+        id: usize,
+        healthy: bool,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for Conn {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl Poolable for Conn {
+        async fn reusable(&self) -> bool {
+            self.healthy
+        }
+    }
+
+    struct Dial {
+        started: Arc<Notify>,
+        gate: Mutex<Option<oneshot::Receiver<bool>>>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl UnaryService<usize> for Dial {
+        type Response = Conn;
+        type Error = crate::ClientError;
+
+        async fn call(&self, _key: usize) -> Result<Conn, Self::Error> {
+            let gate = self.gate.lock().unwrap().take().unwrap();
+            self.started.notify_one();
+            let healthy = gate.await.unwrap();
+            Ok(Conn {
+                id: 2,
+                healthy,
+                dropped: self.dropped.clone(),
+            })
+        }
+    }
+
+    /// Lets an existing connection win the race against a gated dial, then releases the dial
+    /// with the given health. Returns whether the dialed connection was pooled and whether it
+    /// was dropped.
+    async fn run_race(healthy: bool, close_pool: bool) -> (bool, bool) {
+        let mut pool = Some(Pool::<usize, Conn>::new(Some(Config::new(
+            8,
+            Duration::from_secs(3600),
+        ))));
+        let weak_pool = Arc::downgrade(&pool.as_ref().unwrap().inner);
+        let existing = pool.as_ref().unwrap().pooled(
+            pool.as_ref()
+                .unwrap()
+                .connecting(&0, Ver::PingPong)
+                .unwrap(),
+            Conn {
+                id: 1,
+                healthy: true,
+                dropped: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        let dropped = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(Notify::new());
+        let (release, gate) = oneshot::channel();
+        let dial = Dial {
+            started: started.clone(),
+            gate: Mutex::new(Some(gate)),
+            dropped: dropped.clone(),
+        };
+        let task_pool = pool.as_ref().unwrap().clone();
+        let acquired =
+            tokio::spawn(async move { task_pool.get(0, Ver::PingPong, dial).await.unwrap() });
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        existing.reuse().await;
+        let winner = tokio::time::timeout(Duration::from_secs(5), acquired)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            winner.as_ref().id,
+            1,
+            "the existing connection must win while dial is gated"
+        );
+        if close_pool {
+            drop(pool.take());
+        }
+        release.send(healthy).unwrap();
+        let pooled =
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let pooled =
+                        pool.as_ref().is_some_and(|p| {
+                            p.inner.lock().unwrap().idle.get(&0).is_some_and(|entries| {
+                                entries.iter().any(|entry| entry.inner.id == 2)
+                            })
+                        });
+                    if pooled || dropped.load(Ordering::SeqCst) {
+                        return pooled;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        let was_dropped = dropped.load(Ordering::SeqCst);
+        if close_pool {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while weak_pool.upgrade().is_some() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        (pooled, was_dropped)
+    }
+
+    #[tokio::test]
+    async fn unhealthy_losing_dial_is_not_pooled() {
+        let (pooled, dropped) = run_race(false, false).await;
+        assert!(!pooled);
+        assert!(dropped);
+    }
+
+    #[tokio::test]
+    async fn closing_pool_does_not_leak_losing_connection() {
+        let (pooled, dropped) = run_race(true, true).await;
+        assert!(!pooled);
+        assert!(dropped);
+    }
+}
+
+/// Idle connections are reused most-recently-returned first, so surplus ones
+/// age out and expire.
+#[cfg(test)]
+mod idle_reuse_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    struct Conn {
+        id: usize,
+        open: Arc<AtomicUsize>,
+    }
+
+    impl Drop for Conn {
+        fn drop(&mut self) {
+            self.open.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Poolable for Conn {
+        async fn reusable(&self) -> bool {
+            true
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Dial {
+        dialed: Arc<AtomicUsize>,
+        open: Arc<AtomicUsize>,
+    }
+
+    impl UnaryService<usize> for Dial {
+        type Response = Conn;
+        type Error = crate::ClientError;
+
+        async fn call(&self, _key: usize) -> Result<Conn, Self::Error> {
+            self.open.fetch_add(1, Ordering::SeqCst);
+            Ok(Conn {
+                id: self.dialed.fetch_add(1, Ordering::SeqCst),
+                open: self.open.clone(),
+            })
+        }
+    }
+
+    async fn checkout(pool: &Pool<usize, Conn>, dial: &Dial) -> Pooled<usize, Conn> {
+        pool.get(0, Ver::PingPong, dial.clone()).await.unwrap()
+    }
+
+    /// Opens `count` connections at once, then returns them in id order.
+    async fn burst(pool: &Pool<usize, Conn>, dial: &Dial, count: usize) {
+        let mut held = Vec::new();
+        for _ in 0..count {
+            held.push(checkout(pool, dial).await);
+        }
+        for conn in held {
+            conn.reuse().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn most_recently_returned_connection_is_reused_first() {
+        let (pool, dial) = (Pool::new(None), Dial::default());
+        burst(&pool, &dial, 3).await;
+        let held = [
+            checkout(&pool, &dial).await,
+            checkout(&pool, &dial).await,
+            checkout(&pool, &dial).await,
+        ];
+        assert_eq!(held.each_ref().map(|conn| conn.id), [2, 1, 0]);
+        assert_eq!(dial.dialed.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn steady_light_traffic_lets_a_burst_drain() {
+        let (pool, dial) = (Pool::new(None), Dial::default());
+        burst(&pool, &dial, 100).await;
+        assert_eq!(dial.open.load(Ordering::SeqCst), 100);
+        // 10 calls/s would visit all 100 connections every 10 s in oldest-first order.
+        for _ in 0..600 {
+            let conn = checkout(&pool, &dial).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            conn.reuse().await;
+        }
+        assert_eq!(dial.open.load(Ordering::SeqCst), 1);
+        assert_eq!(dial.dialed.load(Ordering::SeqCst), 100);
     }
 }

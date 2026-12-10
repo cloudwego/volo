@@ -4574,7 +4574,7 @@ version = "0.12.0"
 
 [[package]]
 name = "volo-thrift"
-version = "0.12.8"
+version = "0.12.13"
 dependencies = [
  "ahash",
  "anyhow",
