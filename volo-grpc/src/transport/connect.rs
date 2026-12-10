@@ -125,15 +125,15 @@ where
                 generation,
                 last_used,
             }) = conns.by_addr.get_mut(&addr)
+                && !sender.is_closed()
+                && now.duration_since(*last_used) < self.idle_timeout
             {
-                if !sender.is_closed() && now.duration_since(*last_used) < self.idle_timeout {
-                    *last_used = now;
-                    return Ok(Checkout {
-                        sender: sender.clone(),
-                        generation: *generation,
-                        reused: true,
-                    });
-                }
+                *last_used = now;
+                return Ok(Checkout {
+                    sender: sender.clone(),
+                    generation: *generation,
+                    reused: true,
+                });
             }
             match conns.by_addr.get(&addr) {
                 Some(Entry::Connecting {

@@ -108,10 +108,10 @@ where
                         // The connection's peer is the caller's address when no header set one,
                         // whatever headers the client sent.
                         let caller = cx.rpc_info_mut().caller_mut();
-                        if caller.address.is_none() {
-                            if let Some(PeerAddr(peer_addr)) = peer_addr {
-                                caller.set_address(peer_addr);
-                            }
+                        if caller.address.is_none()
+                            && let Some(PeerAddr(peer_addr)) = peer_addr
+                        {
+                            caller.set_address(peer_addr);
                         }
 
                         // callee
