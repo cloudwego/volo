@@ -108,7 +108,7 @@ async fn main() {
 
     // 启动 Server
     Server::with_router(router)
-        .run(volo::net::Address::from(addr))
+        .run(addr)
         .await
         .unwrap();
 }
@@ -205,17 +205,19 @@ impl<S> NamedService for HelloServiceServer<S> {
 }
 ```
 
-### 5.2 Service<ServerContext, Bytes> 实现
+### 5.2 Service<ServerContext<A>, Bytes> 实现
 
 ```rust
-impl<S> Service<ServerContext, Bytes> for HelloServiceServer<S>
+// A 是服务端传输的地址类型，默认 std::net::SocketAddr
+impl<S, A> Service<ServerContext<A>, Bytes> for HelloServiceServer<S>
 where
     S: HelloService + Send + Sync + 'static,
+    A: volo::net::Addr,
 {
     type Response = Bytes;
     type Error = ServerError;
 
-    async fn call(&self, cx: &mut ServerContext, payload: Bytes)
+    async fn call(&self, cx: &mut ServerContext<A>, payload: Bytes)
         -> Result<Bytes, ServerError>
     {
         // 从 context 重建消息标识（零拷贝）
@@ -241,9 +243,15 @@ impl<S> HelloServiceServer<S> {
     }
 }
 
-impl<S: HelloService + Send + Sync + 'static> HelloServiceServer<S> {
+impl<S> HelloServiceServer<S>
+where
+    S: HelloService + Send + Sync + 'static,
+{
     /// 创建单服务 Server（传统用法）
-    pub fn new(inner: S) -> Server<Self, ...> {
+    pub fn new<A>(inner: S) -> Server<Self, ..., A>
+    where
+        A: volo::net::Addr,
+    {
         Server::new(Self { inner })
     }
 }
@@ -287,11 +295,11 @@ async fn main() {
     let addr = "127.0.0.1:8080".parse().unwrap();
 
     let router = Router::new()
-        .with_default_service(HelloServiceServer { inner: HelloImpl })
-        .add_service(EchoServiceServer { inner: EchoImpl });
+        .with_default_service(HelloServiceServer::from_handler(HelloImpl))
+        .add_service(EchoServiceServer::from_handler(EchoImpl));
 
     Server::with_router(router)
-        .run(volo::net::Address::from(addr))
+        .run(addr)
         .await
         .unwrap();
 }

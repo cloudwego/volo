@@ -299,6 +299,42 @@ impl Default for ConfigBuilder {
     }
 }
 
+pub struct InitBuilder {
+    entry: Entry,
+}
+
+impl InitBuilder {
+    pub fn new(entry: Entry) -> Self {
+        InitBuilder { entry }
+    }
+
+    pub fn init(self) -> anyhow::Result<(String, String)> {
+        let mut builder = match self.entry.protocol {
+            model::IdlProtocol::Thrift => InnerBuilder::thrift(),
+            model::IdlProtocol::Protobuf => InnerBuilder::protobuf(),
+        }
+        .filename(self.entry.filename);
+
+        // download repos and get the repo paths
+        let temp_target_dir = tempfile::TempDir::new()?;
+        let repo_dir_map = download_repos_to_target(&self.entry.repos, temp_target_dir.as_ref())?;
+
+        // collect per-IDL no_service flags from `codegen_option.config.no_service`
+        let no_service_paths = collect_no_service_paths(&self.entry.services, &repo_dir_map);
+
+        // get idl builders from services
+        let idl_builders = get_service_builders_from_services(&self.entry.services, &repo_dir_map);
+
+        // add services to the builder
+        builder = builder.add_services(idl_builders);
+        if !no_service_paths.is_empty() {
+            builder = builder.touch_files(no_service_paths);
+        }
+
+        builder.init_service()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -365,41 +401,5 @@ mod tests {
             .unwrap();
 
         assert_eq!(out_dir, explicit);
-    }
-}
-
-pub struct InitBuilder {
-    entry: Entry,
-}
-
-impl InitBuilder {
-    pub fn new(entry: Entry) -> Self {
-        InitBuilder { entry }
-    }
-
-    pub fn init(self) -> anyhow::Result<(String, String)> {
-        let mut builder = match self.entry.protocol {
-            model::IdlProtocol::Thrift => InnerBuilder::thrift(),
-            model::IdlProtocol::Protobuf => InnerBuilder::protobuf(),
-        }
-        .filename(self.entry.filename);
-
-        // download repos and get the repo paths
-        let temp_target_dir = tempfile::TempDir::new()?;
-        let repo_dir_map = download_repos_to_target(&self.entry.repos, temp_target_dir.as_ref())?;
-
-        // collect per-IDL no_service flags from `codegen_option.config.no_service`
-        let no_service_paths = collect_no_service_paths(&self.entry.services, &repo_dir_map);
-
-        // get idl builders from services
-        let idl_builders = get_service_builders_from_services(&self.entry.services, &repo_dir_map);
-
-        // add services to the builder
-        builder = builder.add_services(idl_builders);
-        if !no_service_paths.is_empty() {
-            builder = builder.touch_files(no_service_paths);
-        }
-
-        builder.init_service()
     }
 }

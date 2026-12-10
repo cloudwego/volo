@@ -41,10 +41,9 @@ impl From<ClientError> for ServerError {
     fn from(e: ClientError) -> Self {
         match e {
             ClientError::Application(e) => ServerError::Application(e),
-            ClientError::Transport(e) => ServerError::Application(ApplicationException::new(
-                ApplicationExceptionKind::INTERNAL_ERROR,
-                e.to_string(),
-            )),
+            ClientError::Connect(e) | ClientError::Transport(e) => ServerError::Application(
+                ApplicationException::new(ApplicationExceptionKind::INTERNAL_ERROR, e.to_string()),
+            ),
             ClientError::Protocol(e) => ServerError::Application(ApplicationException::new(
                 ApplicationExceptionKind::PROTOCOL_ERROR,
                 e.to_string(),
@@ -91,6 +90,15 @@ impl ServerError {
 pub enum ClientError {
     #[error("application exception: {0}")]
     Application(#[from] ApplicationException),
+    /// Connection acquisition failed before the request was sent.
+    ///
+    /// This is the only error that guarantees the request never reached the peer, so a layer
+    /// above the transport may retry it at another address with a cloned request; that is what
+    /// the load-balance layer's retry does. The client's own address fallback
+    /// (`ClientBuilder::with_fallback`) happens inside the transport client, around connection
+    /// acquisition, and falls back only on this error. Every other error may follow a send.
+    #[error("connection acquisition exception: {0}")]
+    Connect(TransportException),
     #[error("transport exception: {0}")]
     Transport(#[from] TransportException),
     #[error("protocol exception: {0}")]
@@ -100,10 +108,22 @@ pub enum ClientError {
 }
 
 impl ClientError {
+    /// Only acquisition failures can safely select another transport.
+    pub fn is_connect_failure(&self) -> bool {
+        matches!(self, Self::Connect(_))
+    }
+
+    pub(crate) fn from_acquisition(error: Self) -> Self {
+        match error {
+            Self::Transport(error) => Self::Connect(error),
+            error => error,
+        }
+    }
+
     pub fn append_msg(&mut self, msg: &str) {
         match self {
             ClientError::Application(e) => e.append_msg(msg),
-            ClientError::Transport(e) => e.append_msg(msg),
+            ClientError::Connect(e) | ClientError::Transport(e) => e.append_msg(msg),
             ClientError::Protocol(e) => e.append_msg(msg),
             ClientError::Biz(e) => e.append_msg(msg),
         }
@@ -111,11 +131,12 @@ impl ClientError {
 }
 
 impl Retryable for ClientError {
+    fn is_connect_failure(&self) -> bool {
+        ClientError::is_connect_failure(self)
+    }
+
     fn retryable(&self) -> bool {
-        if let Self::Transport(_) = self {
-            return true;
-        }
-        false
+        matches!(self, Self::Connect(_) | Self::Transport(_))
     }
 }
 

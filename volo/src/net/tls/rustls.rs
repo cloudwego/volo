@@ -2,7 +2,7 @@ use std::{io, io::Result, sync::Arc};
 
 use rustls::{RootCertStore, ServerConfig, pki_types::ServerName};
 use rustls_pki_types::PrivateKeyDer;
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::{TlsAcceptor, TlsConnector, rustls::ClientConfig};
 
 use super::{Acceptor, Connector, TlsConnectorBuilder};
@@ -29,6 +29,9 @@ fn rustls_crypto_provider() -> rustls::crypto::CryptoProvider {
 
     #[cfg(all(feature = "rustls-ring", not(feature = "rustls-aws-lc-rs")))]
     {
+        // The ring backend offers no post-quantum key exchange, which is what rustls deprecated
+        // this provider for; selecting `rustls-ring` opts into that.
+        #[allow(deprecated)]
         return rustls::crypto::ring::default_provider();
     }
 
@@ -75,17 +78,16 @@ impl Connector for RustlsConnector {
         Ok(Self(connector))
     }
 
-    async fn connect(
-        &self,
-        server_name: &str,
-        tcp_stream: TcpStream,
-    ) -> io::Result<super::TlsStream> {
+    async fn connect<IO>(&self, server_name: &str, io: IO) -> io::Result<super::TlsStream<IO>>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send,
+    {
         let sni = ServerName::try_from(server_name)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
             .to_owned();
         tracing::trace!("RustlsConnector::connect({server_name:?})");
         self.0
-            .connect(sni, tcp_stream)
+            .connect(sni, io)
             .await
             .map(tokio_rustls::TlsStream::Client)
             .map(Into::into)
@@ -110,10 +112,13 @@ impl Acceptor for RustlsAcceptor {
         Ok(Self(acceptor))
     }
 
-    async fn accept(&self, tcp_stream: TcpStream) -> Result<super::TlsStream> {
+    async fn accept<IO>(&self, io: IO) -> Result<super::TlsStream<IO>>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send,
+    {
         tracing::trace!("RustlsAcceptor::accept");
         self.0
-            .accept(tcp_stream)
+            .accept(io)
             .await
             .map(tokio_rustls::TlsStream::Server)
             .map(Into::into)

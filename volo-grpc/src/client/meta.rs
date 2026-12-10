@@ -1,7 +1,7 @@
 use std::{net::SocketAddr, str::FromStr};
 
 use metainfo::{Backward, Forward};
-use volo::{Service, context::Context};
+use volo::{Service, context::Context, net::Addr};
 
 use crate::{
     Request, Response, Status,
@@ -23,13 +23,14 @@ impl<S> MetaService<S> {
     }
 }
 
-impl<T, U, S> Service<ClientContext, Request<T>> for MetaService<S>
+impl<T, U, S, A> Service<ClientContext<A>, Request<T>> for MetaService<S>
 where
-    S: Service<ClientContext, Request<T>, Response = Response<U>, Error = Status>
+    S: Service<ClientContext<A>, Request<T>, Response = Response<U>, Error = Status>
         + Send
         + 'static
         + Sync,
     T: Send + 'static,
+    A: Addr,
 {
     type Response = S::Response;
 
@@ -37,7 +38,7 @@ where
 
     async fn call(
         &self,
-        cx: &mut ClientContext,
+        cx: &mut ClientContext<A>,
         mut volo_req: Request<T>,
     ) -> Result<Self::Response, Self::Error> {
         let metadata = volo_req.metadata_mut();
@@ -79,13 +80,15 @@ where
         _ = metainfo::METAINFO.with(|metainfo| {
             let mut metainfo = metainfo.borrow_mut();
 
-            // callee
-            if let Some(ad) = metadata.remove(HEADER_TRANS_REMOTE_ADDR) {
-                let maybe_addr = ad.to_str()?.parse::<SocketAddr>();
-                if let Ok(addr) = maybe_addr {
-                    cx.rpc_info_mut()
-                        .callee_mut()
-                        .set_address(volo::net::Address::from(addr));
+            // callee: the remote address reported by the peer fits a context only over socket
+            // addresses; any other context keeps the header for a layer that can hold it.
+            if let Some(ad) = metadata.get(HEADER_TRANS_REMOTE_ADDR) {
+                let addr = ad.to_str()?.parse::<SocketAddr>();
+                match addr {
+                    Ok(addr) if !cx.rpc_info_mut().callee_mut().set_socket_addr(addr) => {}
+                    _ => {
+                        metadata.remove(HEADER_TRANS_REMOTE_ADDR);
+                    }
                 }
             }
 

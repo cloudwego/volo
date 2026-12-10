@@ -2,9 +2,10 @@
 
 use std::{error::Error, fmt, net::SocketAddr};
 
+use faststr::FastStr;
 use http::uri::Uri;
 use paste::paste;
-use volo::{context::Endpoint, net::Address};
+use volo::{context::Endpoint, net::Addr};
 
 use super::BoxError;
 use crate::body::BodyConvertError;
@@ -42,7 +43,9 @@ pub struct ClientError {
     // Considering that the field will not be used in the hot path, in order to avoid the problem
     // of `ClientError` being too large, we added `Box` to `Uri`.
     uri: Option<Box<Uri>>,
-    addr: Option<SocketAddr>,
+    // The address the request was sent to, as text: an error is not generic over the client's
+    // address type, and the address is only reported, never dialed again.
+    addr: Option<FastStr>,
 }
 
 impl ClientError {
@@ -68,7 +71,7 @@ impl ClientError {
     /// Set a [`SocketAddr`] to the [`ClientError`].
     #[inline]
     pub fn set_addr(&mut self, addr: SocketAddr) {
-        self.addr = Some(addr);
+        self.addr = Some(addr.to_string().into());
     }
 
     /// Consume current [`ClientError`] and return a new one with given [`Uri`].
@@ -88,30 +91,30 @@ impl ClientError {
     /// Consume current [`ClientError`] and return a new one with given [`SocketAddr`].
     #[inline]
     pub fn with_addr(mut self, addr: SocketAddr) -> Self {
-        self.addr = Some(addr);
+        self.addr = Some(addr.to_string().into());
         self
     }
 
-    /// Consume current [`ClientError`] and return a new one with [`SocketAddr`] from the
-    /// [`Address`] if exists.
+    /// Consume current [`ClientError`] and return a new one with the given address of any
+    /// transport, kept as its [`Display`](fmt::Display) text.
     #[inline]
-    pub fn with_address(mut self, address: Address) -> Self {
-        match address {
-            Address::Ip(addr) => self.addr = Some(addr),
-            #[cfg(target_family = "unix")]
-            Address::Unix(_) => {}
-            #[allow(unreachable_patterns)]
-            _ => unimplemented!("unsupported type of address"),
-        }
+    pub fn with_address<A>(mut self, address: &A) -> Self
+    where
+        A: Addr,
+    {
+        self.addr = Some(address.to_string().into());
         self
     }
 
-    /// Consume current [`ClientError`] and return a new one with [`SocketAddr`] from the
-    /// [`Address`] if exists.
+    /// Consume current [`ClientError`] and return a new one with the address of the
+    /// [`Endpoint`] if it has one.
     #[inline]
-    pub fn with_endpoint(mut self, ep: &Endpoint) -> Self {
-        if let Some(Address::Ip(addr)) = &ep.address {
-            self.addr = Some(*addr);
+    pub fn with_endpoint<A>(mut self, ep: &Endpoint<A>) -> Self
+    where
+        A: Addr,
+    {
+        if let Some(address) = &ep.address {
+            self.addr = Some(address.to_string().into());
         }
         self
     }
@@ -128,10 +131,11 @@ impl ClientError {
         self.uri.as_deref()
     }
 
-    /// Get a reference to the [`SocketAddr`] if it exists
+    /// The address the request was sent to, as text, if it is known: a socket address for the
+    /// built-in TCP transport, the address of any other transport as it displays.
     #[inline]
-    pub fn addr(&self) -> Option<&SocketAddr> {
-        self.addr.as_ref()
+    pub fn addr(&self) -> Option<&str> {
+        self.addr.as_deref()
     }
 }
 
@@ -322,7 +326,10 @@ simple_error!(LoadBalance => NoAvailableEndpoint => "no available endpoint");
 
 #[cfg(test)]
 mod client_error_tests {
-    use std::error::Error;
+    use std::{error::Error, net::SocketAddr};
+
+    use faststr::FastStr;
+    use volo::{context::Endpoint, net::Either};
 
     use crate::error::client::{
         BadHostName, BadScheme, BodyNotReplayable, InvalidRedirectLocation, NoAddress,
@@ -364,5 +371,26 @@ mod client_error_tests {
                 .unwrap()
                 .is::<NoAvailableEndpoint>()
         );
+    }
+
+    #[test]
+    fn address_of_any_transport_is_kept() {
+        let sa: SocketAddr = "127.0.0.1:2280".parse().unwrap();
+        let unix = "/run/agent.sock".to_string();
+
+        assert_eq!(timeout().addr(), None);
+        assert_eq!(timeout().with_addr(sa).addr(), Some("127.0.0.1:2280"));
+
+        // A socket address composed into another address type is still reported.
+        let tcp = timeout().with_address(&Either::<String, SocketAddr>::Right(sa));
+        assert_eq!(tcp.addr(), Some("127.0.0.1:2280"));
+        assert!(tcp.to_string().contains("to addr 127.0.0.1:2280"));
+        let uds = timeout().with_address(&Either::<String, SocketAddr>::Left(unix.clone()));
+        assert_eq!(uds.addr(), Some("/run/agent.sock"));
+
+        let mut ep = Endpoint::<Either<String, SocketAddr>>::new(FastStr::from_static_str("agent"));
+        assert_eq!(timeout().with_endpoint(&ep).addr(), None);
+        ep.set_address(Either::Left(unix));
+        assert_eq!(timeout().with_endpoint(&ep).addr(), Some("/run/agent.sock"));
     }
 }

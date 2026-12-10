@@ -24,7 +24,7 @@ Volo uses [`Motore`][motore] as its middleware abstraction, which is powered by 
 
 ### Crates
 
-Volo mainly consists of six crates:
+Volo mainly consists of the following crates:
 
 1. The [`volo`][volo] crate, which contains the common components of the framework.
 2. The [`volo-thrift`][volo-thrift] crate, which provides the Thrift RPC implementation.
@@ -33,6 +33,8 @@ Volo mainly consists of six crates:
 5. The [`volo-build`][volo-build] crate, which generates thrift and protobuf code.
 6. The [`volo-cli`][volo-cli] crate, which provides the CLI interface to bootstrap a new project and manages the idl files.
 7. The [`volo-macros`][volo-macros] crate, which provides the macros for the framework.
+8. The [`volo-shmipc`][volo-shmipc] crate, which provides a shared memory IPC transport (Unix only) built on volo's transport extension points.
+9. The [`volo-unixsocket`][volo-unixsocket] crate, which provides a Unix domain socket transport built on volo's transport extension points.
 
 ### Features
 
@@ -129,4 +131,6 @@ For the full list, you may refer to the [CREDITS.md](https://github.com/cloudweg
 [volo-build]: https://docs.rs/volo-build
 [volo-cli]: https://crates.io/crates/volo-cli
 [volo-macros]: https://docs.rs/volo-macros
+[volo-shmipc]: https://docs.rs/volo-shmipc
+[volo-unixsocket]: https://docs.rs/volo-unixsocket
 [examples]: https://github.com/cloudwego/volo/tree/main/examples

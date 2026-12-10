@@ -20,14 +20,17 @@ Volo 使用 [`Motore`][motore] 作为其中间件抽象层, Motore 基于 AFIT �
 
 ### Crates
 
-Volo 主要包含 6 个 crate 库:
+Volo 主要包含以下 crate 库:
 
 1. [`volo`][volo] - 包含框架的通用组件。
 2. [`volo-thrift`][volo-thrift] - 提供 **thrift** RPC 消息协议支持。
 3. [`volo-grpc`][volo-grpc] - 提供 **gRPC** RPC 消息协议支持。
-4. [`volo-build`][volo-build] - 通过 **thrift** 或 **protobuf** 文件生成 rust 代码。
-5. [`volo-cli`][volo-cli] - 命令行工具，基于 thrift 和 protobuf 的 IDL 生成 项目脚手架。
-6. [`volo-macros`][volo-macros] - 框架的中间件抽象层。
+4. [`volo-http`][volo-http] - 提供 **HTTP** 协议支持。
+5. [`volo-build`][volo-build] - 通过 **thrift** 或 **protobuf** 文件生成 rust 代码。
+6. [`volo-cli`][volo-cli] - 命令行工具，基于 thrift 和 protobuf 的 IDL 生成 项目脚手架。
+7. [`volo-macros`][volo-macros] - 框架的中间件抽象层。
+8. [`volo-shmipc`][volo-shmipc] - 基于 volo 传输扩展点实现的共享内存 IPC 传输（仅 Unix）。
+9. [`volo-unixsocket`][volo-unixsocket] - 基于 volo 传输扩展点实现的 Unix 域套接字传输。
 
 ### 特点
 
@@ -118,7 +121,10 @@ Volo 使用 MIT license 和 the Apache License (Version 2.0) 双重许可证。
 [volo]: https://docs.rs/volo
 [volo-thrift]: https://docs.rs/volo-thrift
 [volo-grpc]: https://docs.rs/volo-grpc
+[volo-http]: https://docs.rs/volo-http
 [volo-build]: https://docs.rs/volo-build
 [volo-cli]: https://crates.io/crates/volo-cli
 [volo-macros]: https://docs.rs/volo-macros
+[volo-shmipc]: https://docs.rs/volo-shmipc
+[volo-unixsocket]: https://docs.rs/volo-unixsocket
 [examples]: https://github.com/cloudwego/volo/tree/main/examples

@@ -21,7 +21,6 @@ pub mod prelude {
     pub use bytes::Bytes;
     pub use http;
     pub use hyper;
-    pub use volo::net::Address;
 
     #[cfg(feature = "client")]
     pub use crate::client::prelude::*;

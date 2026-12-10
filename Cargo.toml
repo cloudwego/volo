@@ -6,7 +6,9 @@ members = [
   "volo-grpc",
   "volo-http",
   "volo-macros",
+  "volo-shmipc",
   "volo-thrift",
+  "volo-unixsocket",
 
   "examples",
   "examples/volo-gen",
@@ -63,7 +65,6 @@ http = "1"
 http-body = "1"
 http-body-util = "0.1"
 hyper = "1.13.1"
-hyper-timeout = "0.5"
 hyper-util = "0.1.11"
 ipnet = "2"
 itertools = "0.14"

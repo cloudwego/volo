@@ -8,7 +8,7 @@ use motore::service::Service;
 use pilota::thrift::ThriftException;
 use tokio::sync::{futures::Notified, mpsc};
 use tracing::*;
-use volo::{context::Context, net::Address, volo_unreachable};
+use volo::{context::Context, net::Addr, volo_unreachable};
 
 use crate::{
     DummyMessage, EntryMessage, ServerError, ThriftMessage,
@@ -21,28 +21,29 @@ use crate::{
 
 const CHANNEL_SIZE: usize = 1024;
 
-pub async fn serve<Svc, Req, Resp, E, D>(
+pub async fn serve<Svc, Req, Resp, E, D, A>(
     mut encoder: E,
     mut decoder: D,
     notified: Notified<'_>,
     exit_mark: Arc<std::sync::atomic::AtomicBool>,
     service: Svc,
-    stat_tracer: Arc<[crate::server::TraceFn]>,
-    peer_addr: Option<Address>,
+    stat_tracer: Arc<[crate::server::TraceFn<A>]>,
+    peer_addr: Option<A>,
 ) where
-    Svc: Service<ServerContext, Req, Response = Resp> + Send + Clone + 'static + Sync,
+    Svc: Service<ServerContext<A>, Req, Response = Resp> + Send + Clone + 'static + Sync,
     Svc::Error: Into<ServerError> + Send,
     Req: EntryMessage + 'static,
     Resp: EntryMessage + 'static,
     E: Encoder,
     D: Decoder,
+    A: Addr,
 {
     tokio::pin!(notified);
 
     // mpsc channel used to send responses to the loop
     let (send_tx, mut send_rx) = mpsc::channel(CHANNEL_SIZE);
     let (error_send_tx, mut error_send_rx) =
-        mpsc::channel::<(ServerContext, ThriftMessage<DummyMessage>)>(1);
+        mpsc::channel::<(ServerContext<A>, ThriftMessage<DummyMessage>)>(1);
 
     tokio::spawn({
         let peer_addr = peer_addr.clone();
@@ -58,7 +59,7 @@ pub async fn serve<Svc, Req, Resp, E, D>(
                                         if let Err(e) = metainfo::METAINFO
                                             .scope(
                                                 RefCell::new(mi),
-                                                encoder.encode::<Resp, ServerContext>(&mut cx, msg),
+                                                encoder.encode::<Resp, ServerContext<A>>(&mut cx, msg),
                                             )
                                             .await
                                         {
@@ -94,7 +95,7 @@ pub async fn serve<Svc, Req, Resp, E, D>(
                                     Some((mut cx, msg)) => {
                                         cx.set_conn_reset_by_ttheader(true);
                                         if let Err(e) = encoder
-                                            .encode::<DummyMessage, ServerContext>(&mut cx, msg)
+                                            .encode::<DummyMessage, ServerContext<A>>(&mut cx, msg)
                                             .await
                                         {
                                             stat_tracer.iter().for_each(|f| f(&cx));
@@ -133,7 +134,7 @@ pub async fn serve<Svc, Req, Resp, E, D>(
         .scope(RefCell::new(MetaInfo::default()), async {
             loop {
                 // new context
-                let mut cx = ServerContext::default();
+                let mut cx = ServerContext::<A>::default();
                 if let Some(peer_addr) = &peer_addr {
                     cx.rpc_info_mut()
                         .caller_mut()

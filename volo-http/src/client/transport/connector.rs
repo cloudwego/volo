@@ -1,20 +1,35 @@
 use http::uri::Scheme;
 use motore::service::UnaryService;
-use volo::net::{Address, conn::Conn};
+use tokio::io::{AsyncRead, AsyncWrite};
+use volo::net::dial::MakeTransport;
+#[cfg(feature = "__tls")]
+use volo::net::{
+    Either,
+    tls::{TlsConnector, TlsStream},
+};
 
-use super::{plain::PlainMakeConnection, protocol::ClientTransportConfig};
-use crate::error::{ClientError, client::bad_scheme};
+use super::protocol::ClientTransportConfig;
+use crate::error::{
+    ClientError,
+    client::{bad_scheme, request_error},
+};
 
-pub struct ConnectorBuilder<'a> {
-    mk_conn: HttpMakeConnection,
+pub struct ConnectorBuilder<'a, MkT> {
+    mk_transport: MkT,
+    #[cfg(feature = "__tls")]
+    tls_connector: Option<TlsConnector>,
     #[allow(unused)] // for non-tls
     config: &'a ClientTransportConfig,
 }
 
-impl<'a> ConnectorBuilder<'a> {
-    pub fn new(config: &'a ClientTransportConfig) -> Self {
-        let mk_conn = HttpMakeConnection::Plain(PlainMakeConnection::default());
-        Self { mk_conn, config }
+impl<'a, MkT> ConnectorBuilder<'a, MkT> {
+    pub fn new(config: &'a ClientTransportConfig, mk_transport: MkT) -> Self {
+        Self {
+            mk_transport,
+            #[cfg(feature = "__tls")]
+            tls_connector: None,
+            config,
+        }
     }
 
     #[cfg(feature = "__tls")]
@@ -23,22 +38,18 @@ impl<'a> ConnectorBuilder<'a> {
     }
 
     #[cfg(feature = "__tls")]
-    pub fn with_tls_connector(self, tls_connector: volo::net::tls::TlsConnector) -> Self {
-        let Self { mk_conn, config } = self;
-        if config.disable_tls {
+    pub fn with_tls_connector(mut self, tls_connector: TlsConnector) -> Self {
+        if self.config.disable_tls {
             panic!("Try calling `ConnectorBuilder::with_tls_connector` with TLS disabled");
         }
-        let mk_conn = match mk_conn {
-            HttpMakeConnection::Plain(plain) => {
-                HttpMakeConnection::Tls(super::tls::TlsMakeConnection::new(plain, tls_connector))
-            }
-            HttpMakeConnection::Tls(tls) => HttpMakeConnection::Tls(tls),
-        };
-
-        Self { mk_conn, config }
+        // A connector given by hand wins over the default one.
+        if self.tls_connector.is_none() {
+            self.tls_connector = Some(tls_connector);
+        }
+        self
     }
 
-    pub fn build(self) -> HttpMakeConnection {
+    pub fn build(self) -> HttpMakeConnection<MkT> {
         let this = self;
 
         #[cfg(feature = "__tls")]
@@ -50,13 +61,17 @@ impl<'a> ConnectorBuilder<'a> {
             this.with_tls()
         };
 
-        this.mk_conn
+        HttpMakeConnection {
+            mk_transport: this.mk_transport,
+            #[cfg(feature = "__tls")]
+            tls_connector: this.tls_connector,
+        }
     }
 }
 
 #[cfg(feature = "__tls")]
-fn default_tls_connector() -> volo::net::tls::TlsConnector {
-    volo::net::tls::TlsConnector::builder()
+fn default_tls_connector() -> TlsConnector {
+    TlsConnector::builder()
         .with_alpn_protocols([
             #[cfg(feature = "http2")]
             "h2",
@@ -67,44 +82,99 @@ fn default_tls_connector() -> volo::net::tls::TlsConnector {
         .unwrap_or_default()
 }
 
+/// The peer of one request: its scheme and its address in the client's address type.
 #[derive(Clone, Debug)]
-pub(super) struct PeerInfo {
+pub(super) struct PeerInfo<A> {
     pub scheme: Scheme,
-    pub address: Address,
+    pub address: A,
     #[cfg(feature = "__tls")]
     pub name: faststr::FastStr,
 }
 
+/// The connection a request runs over: the transport's connection, inside a TLS session for
+/// `https`.
+#[cfg(feature = "__tls")]
+pub(crate) type HttpIo<C> = Either<TlsStream<C>, C>;
+
+/// The connection a request runs over: the transport's connection.
+#[cfg(not(feature = "__tls"))]
+pub(crate) type HttpIo<C> = C;
+
+/// Dials the peer of a request with the client's [`MakeTransport`] and, for `https`, runs the TLS
+/// handshake over the connection.
 #[derive(Clone, Debug)]
-pub enum HttpMakeConnection {
-    Plain(PlainMakeConnection),
+pub struct HttpMakeConnection<MkT> {
+    mk_transport: MkT,
     #[cfg(feature = "__tls")]
-    Tls(super::tls::TlsMakeConnection),
+    tls_connector: Option<TlsConnector>,
 }
 
-impl HttpMakeConnection {
-    pub fn builder(config: &ClientTransportConfig) -> ConnectorBuilder<'_> {
-        ConnectorBuilder::new(config)
+impl<MkT> HttpMakeConnection<MkT> {
+    pub fn builder(config: &ClientTransportConfig, mk_transport: MkT) -> ConnectorBuilder<'_, MkT> {
+        ConnectorBuilder::new(config, mk_transport)
     }
 }
 
-impl UnaryService<PeerInfo> for HttpMakeConnection {
-    type Response = Conn;
+impl<MkT> UnaryService<PeerInfo<MkT::Address>> for HttpMakeConnection<MkT>
+where
+    MkT: MakeTransport,
+    MkT::Conn: AsyncRead + AsyncWrite + Unpin,
+{
+    type Response = HttpIo<MkT::Conn>;
     type Error = ClientError;
 
-    async fn call(&self, req: PeerInfo) -> Result<Self::Response, Self::Error> {
-        match self {
-            Self::Plain(plain) => {
-                if req.scheme != Scheme::HTTP {
-                    return Err(bad_scheme(req.scheme));
+    async fn call(&self, peer: PeerInfo<MkT::Address>) -> Result<Self::Response, Self::Error> {
+        // A scheme the connector cannot serve is rejected before anything is dialed.
+        let https = peer.scheme == Scheme::HTTPS;
+        if !https && peer.scheme != Scheme::HTTP {
+            return Err(bad_scheme(peer.scheme));
+        }
+        #[cfg(feature = "__tls")]
+        let tls_connector = match (https, &self.tls_connector) {
+            (true, Some(tls_connector)) => Some(tls_connector),
+            (true, None) => return Err(bad_scheme(peer.scheme)),
+            (false, _) => None,
+        };
+        #[cfg(not(feature = "__tls"))]
+        if https {
+            return Err(bad_scheme(peer.scheme));
+        }
+
+        tracing::debug!("[Volo-HTTP] connecting to target: {peer:?}");
+        let conn = match self
+            .mk_transport
+            .make_connection(peer.address.clone())
+            .await
+        {
+            Ok(conn) => conn,
+            Err(err) => {
+                tracing::warn!("[Volo-HTTP] failed to make connection, error: {err}");
+                return Err(request_error(err).with_address(&peer.address));
+            }
+        };
+
+        #[cfg(feature = "__tls")]
+        if let Some(tls_connector) = tls_connector {
+            // FIXME: tokio-rustls does not support setting alpn for each connection
+            tracing::debug!(
+                "[Volo-HTTP] try to make tls handshake, name: {:?}",
+                peer.name
+            );
+            return match tls_connector.connect(&peer.name, conn).await {
+                Ok(stream) => Ok(Either::Left(stream)),
+                Err(err) => {
+                    tracing::warn!("[Volo-HTTP] failed to make tls connection, error: {err}");
+                    Err(request_error(err))
                 }
-                plain.call(req).await
-            }
-            #[cfg(feature = "__tls")]
-            Self::Tls(tls) => {
-                // FIXME: tokio-rustls does not support setting alpn for each connection
-                tls.call(req).await
-            }
+            };
+        }
+        #[cfg(feature = "__tls")]
+        {
+            Ok(Either::Right(conn))
+        }
+        #[cfg(not(feature = "__tls"))]
+        {
+            Ok(conn)
         }
     }
 }

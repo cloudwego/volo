@@ -1,6 +1,7 @@
 use std::{
     future::Future,
     marker::PhantomData,
+    net::SocketAddr,
     pin::Pin,
     task::{Context, Poll},
 };
@@ -8,6 +9,7 @@ use std::{
 use futures_util::future::BoxFuture;
 use http::request::Parts;
 use motore::service::Service;
+use volo::net::Addr;
 
 use super::{
     IntoResponse,
@@ -21,14 +23,14 @@ use crate::{
     utils::macros::{all_the_tuples, all_the_tuples_with_special_case},
 };
 
-pub trait Handler<T, B, E>: Sized {
+pub trait Handler<T, B, E, A: Addr = SocketAddr>: Sized {
     fn handle(
         self,
-        cx: &mut ServerContext,
+        cx: &mut ServerContext<A>,
         req: Request<B>,
     ) -> impl Future<Output = Response> + Send;
 
-    fn into_service(self) -> HandlerService<Self, T, B, E> {
+    fn into_service(self) -> HandlerService<Self, T, B, E, A> {
         HandlerService {
             handler: self,
             _marker: PhantomData,
@@ -36,14 +38,15 @@ pub trait Handler<T, B, E>: Sized {
     }
 }
 
-impl<F, Fut, Res, B, E> Handler<((),), B, E> for F
+impl<F, Fut, Res, B, E, A> Handler<((),), B, E, A> for F
 where
     F: FnOnce() -> Fut + Clone + Send,
     Fut: Future<Output = Res> + Send,
     Res: IntoResponse,
     B: Send,
+    A: Addr,
 {
-    async fn handle(self, _cx: &mut ServerContext, _: Request<B>) -> Response {
+    async fn handle(self, _cx: &mut ServerContext<A>, _: Request<B>) -> Response {
         self().await.into_response()
     }
 }
@@ -53,16 +56,16 @@ macro_rules! impl_handler {
         [$($ty:ident),*], $last:ident
     ) => {
         #[allow(non_snake_case, unused_mut, unused_variables)]
-        impl<F, Fut, Res, M, $($ty,)* $last, B, E> Handler<(M, $($ty,)* $last,), B, E> for F
+        impl<F, Fut, Res, M, $($ty,)* $last, B, E, A: Addr> Handler<(M, $($ty,)* $last,), B, E, A> for F
         where
             F: FnOnce($($ty,)* $last) -> Fut + Clone + Send,
             Fut: Future<Output = Res> + Send,
             Res: IntoResponse,
-            $( for<'r> $ty: FromContext + Send + 'r, )*
-            for<'r> $last: FromRequest<B, M> + Send + 'r,
+            $( for<'r> $ty: FromContext<A> + Send + 'r, )*
+            for<'r> $last: FromRequest<B, A, M> + Send + 'r,
             B: Send,
         {
-            async fn handle(self, cx: &mut ServerContext, req: Request<B>) -> Response {
+            async fn handle(self, cx: &mut ServerContext<A>, req: Request<B>) -> Response {
                 let (mut parts, body) = req.into_parts();
                 $(
                     let $ty = match $ty::from_context(cx, &mut parts).await {
@@ -85,12 +88,12 @@ macro_rules! impl_handler {
 
 all_the_tuples_with_special_case!(impl_handler);
 
-pub struct HandlerService<H, T, B, E> {
+pub struct HandlerService<H, T, B, E, A> {
     handler: H,
-    _marker: PhantomData<fn(T, B, E)>,
+    _marker: PhantomData<fn(T, B, E, A)>,
 }
 
-impl<H, T, B, E> Clone for HandlerService<H, T, B, E>
+impl<H, T, B, E, A> Clone for HandlerService<H, T, B, E, A>
 where
     H: Clone,
 {
@@ -102,37 +105,39 @@ where
     }
 }
 
-impl<H, T, B, E> Service<ServerContext, Request<B>> for HandlerService<H, T, B, E>
+impl<H, T, B, E, A> Service<ServerContext<A>, Request<B>> for HandlerService<H, T, B, E, A>
 where
-    H: Handler<T, B, E> + Clone + Send + Sync,
+    H: Handler<T, B, E, A> + Clone + Send + Sync,
     B: Send,
+    A: Addr,
 {
     type Response = Response;
     type Error = E;
 
     async fn call(
         &self,
-        cx: &mut ServerContext,
+        cx: &mut ServerContext<A>,
         req: Request<B>,
     ) -> Result<Self::Response, Self::Error> {
         Ok(self.handler.clone().handle(cx, req).await)
     }
 }
 
-pub trait HandlerWithoutRequest<T, Ret>: Sized {
+pub trait HandlerWithoutRequest<T, Ret, A: Addr = SocketAddr>: Sized {
     fn handle(
         self,
-        cx: &mut ServerContext,
+        cx: &mut ServerContext<A>,
         parts: &mut Parts,
     ) -> impl Future<Output = Result<Ret, Response>> + Send;
 }
 
-impl<F, Fut, Ret> HandlerWithoutRequest<(), Ret> for F
+impl<F, Fut, Ret, A> HandlerWithoutRequest<(), Ret, A> for F
 where
     F: FnOnce() -> Fut + Clone + Send,
     Fut: Future<Output = Ret> + Send,
+    A: Addr,
 {
-    async fn handle(self, _: &mut ServerContext, _: &mut Parts) -> Result<Ret, Response> {
+    async fn handle(self, _: &mut ServerContext<A>, _: &mut Parts) -> Result<Ret, Response> {
         Ok(self().await)
     }
 }
@@ -142,15 +147,15 @@ macro_rules! impl_handler_without_request {
         $($ty:ident),* $(,)?
     ) => {
         #[allow(non_snake_case, unused_mut, unused_variables)]
-        impl<F, Fut, Ret, $($ty,)*> HandlerWithoutRequest<($($ty,)*), Ret> for F
+        impl<F, Fut, Ret, $($ty,)* A: Addr> HandlerWithoutRequest<($($ty,)*), Ret, A> for F
         where
             F: FnOnce($($ty,)*) -> Fut + Clone + Send,
             Fut: Future<Output = Ret> + Send,
-            $( for<'r> $ty: FromContext + Send + 'r, )*
+            $( for<'r> $ty: FromContext<A> + Send + 'r, )*
         {
             async fn handle(
                 self,
-                cx: &mut ServerContext,
+                cx: &mut ServerContext<A>,
                 parts: &mut Parts,
             ) -> Result<Ret, Response> {
                 $(
@@ -167,33 +172,34 @@ macro_rules! impl_handler_without_request {
 
 all_the_tuples!(impl_handler_without_request);
 
-pub trait MiddlewareHandlerFromFn<'r, T, B, B2, E2>: Sized {
+pub trait MiddlewareHandlerFromFn<'r, T, B, B2, E2, A: Addr = SocketAddr>: Sized {
     type Future: Future<Output = Response> + Send + 'r;
 
     fn handle(
         &self,
-        cx: &'r mut ServerContext,
+        cx: &'r mut ServerContext<A>,
         req: Request<B>,
-        next: Next<B2, E2>,
+        next: Next<B2, E2, A>,
     ) -> Self::Future;
 }
 
-impl<'r, F, Fut, Res, B, B2, E2> MiddlewareHandlerFromFn<'r, (), B, B2, E2> for F
+impl<'r, F, Fut, Res, B, B2, E2, A> MiddlewareHandlerFromFn<'r, (), B, B2, E2, A> for F
 where
-    F: Fn(&'r mut ServerContext, Request<B>, Next<B2, E2>) -> Fut + Copy + Send + Sync + 'r,
+    F: Fn(&'r mut ServerContext<A>, Request<B>, Next<B2, E2, A>) -> Fut + Copy + Send + Sync + 'r,
     Fut: Future<Output = Res> + Send + 'r,
     Res: IntoResponse + 'r,
     B: Send + 'r,
     B2: Send + 'r,
     E2: 'r,
+    A: Addr,
 {
     type Future = ResponseFuture<'r, Response>;
 
     fn handle(
         &self,
-        cx: &'r mut ServerContext,
+        cx: &'r mut ServerContext<A>,
         req: Request<B>,
-        next: Next<B2, E2>,
+        next: Next<B2, E2, A>,
     ) -> Self::Future {
         let f = *self;
 
@@ -208,17 +214,17 @@ macro_rules! impl_middleware_handler_from_fn {
         $($ty:ident),* $(,)?
     ) => {
         #[allow(non_snake_case, unused_mut, unused_variables)]
-        impl<'r, F, Fut, Res, $($ty,)* B, B2, E2>
-            MiddlewareHandlerFromFn<'r, ($($ty,)*), B, B2, E2> for F
+        impl<'r, F, Fut, Res, $($ty,)* B, B2, E2, A: Addr>
+            MiddlewareHandlerFromFn<'r, ($($ty,)*), B, B2, E2, A> for F
         where
-            F: Fn($($ty,)* &'r mut ServerContext, Request<B>, Next<B2, E2>) -> Fut
+            F: Fn($($ty,)* &'r mut ServerContext<A>, Request<B>, Next<B2, E2, A>) -> Fut
                 + Copy
                 + Send
                 + Sync
                 + 'r,
             Fut: Future<Output = Res> + Send + 'r,
             Res: IntoResponse + 'r,
-            $( $ty: FromContext + Send + 'r, )*
+            $( $ty: FromContext<A> + Send + 'r, )*
             B: Send + 'r,
             B2: Send + 'r,
             E2: 'r,
@@ -227,9 +233,9 @@ macro_rules! impl_middleware_handler_from_fn {
 
             fn handle(
                 &self,
-                cx: &'r mut ServerContext,
+                cx: &'r mut ServerContext<A>,
                 req: Request<B>,
-                next: Next<B2, E2>,
+                next: Next<B2, E2, A>,
             ) -> Self::Future {
                 let f = *self;
 
@@ -255,20 +261,21 @@ macro_rules! impl_middleware_handler_from_fn {
 
 all_the_tuples!(impl_middleware_handler_from_fn);
 
-pub trait MiddlewareHandlerMapResponse<'r, T, R1, R2>: Sized {
+pub trait MiddlewareHandlerMapResponse<'r, T, R1, R2, A: Addr = SocketAddr>: Sized {
     type Future: Future<Output = R2> + Send + 'r;
-    fn handle(&self, cx: &'r mut ServerContext, resp: R1) -> Self::Future;
+    fn handle(&self, cx: &'r mut ServerContext<A>, resp: R1) -> Self::Future;
 }
 
-impl<'r, F, Fut, R1, R2> MiddlewareHandlerMapResponse<'r, ((),), R1, R2> for F
+impl<'r, F, Fut, R1, R2, A> MiddlewareHandlerMapResponse<'r, ((),), R1, R2, A> for F
 where
     F: Fn(R1) -> Fut + Copy + Send + Sync + 'r,
     Fut: Future<Output = R2> + Send + 'r,
     R2: 'r,
+    A: Addr,
 {
     type Future = ResponseFuture<'r, R2>;
 
-    fn handle(&self, _: &'r mut ServerContext, resp: R1) -> Self::Future {
+    fn handle(&self, _: &'r mut ServerContext<A>, resp: R1) -> Self::Future {
         let f = *self;
 
         ResponseFuture {
@@ -277,15 +284,16 @@ where
     }
 }
 
-impl<'r, F, Fut, R1, R2> MiddlewareHandlerMapResponse<'r, (ServerContext,), R1, R2> for F
+impl<'r, F, Fut, R1, R2, A> MiddlewareHandlerMapResponse<'r, (ServerContext<A>,), R1, R2, A> for F
 where
-    F: Fn(&'r mut ServerContext, R1) -> Fut + Copy + Send + Sync + 'r,
+    F: Fn(&'r mut ServerContext<A>, R1) -> Fut + Copy + Send + Sync + 'r,
     Fut: Future<Output = R2> + Send + 'r,
     R2: 'r,
+    A: Addr,
 {
     type Future = ResponseFuture<'r, R2>;
 
-    fn handle(&self, cx: &'r mut ServerContext, resp: R1) -> Self::Future {
+    fn handle(&self, cx: &'r mut ServerContext<A>, resp: R1) -> Self::Future {
         let f = *self;
 
         ResponseFuture {
@@ -318,7 +326,6 @@ mod handler_tests {
     use faststr::FastStr;
     use http::{method::Method, status::StatusCode, uri::Uri};
     use hyper::body::Incoming;
-    use volo::net::Address;
 
     use super::{Handler, MiddlewareHandlerMapResponse};
     use crate::{
@@ -346,7 +353,7 @@ mod handler_tests {
         async fn ret() -> String {
             unimplemented!()
         }
-        async fn many_things(_: Method, _: Uri, _: Address, _: String) -> String {
+        async fn many_things(_: Method, _: Uri, _: std::net::SocketAddr, _: String) -> String {
             unimplemented!()
         }
 
@@ -371,7 +378,7 @@ mod handler_tests {
         async fn one_part(_: Uri) -> String {
             unimplemented!()
         }
-        async fn many_things(_: Method, _: Uri, _: Address) -> String {
+        async fn many_things(_: Method, _: Uri, _: std::net::SocketAddr) -> String {
             unimplemented!()
         }
 

@@ -3,6 +3,7 @@
 //! aborted.
 use motore::{layer::Layer, service::Service};
 use tracing::warn;
+use volo::net::Addr;
 
 use crate::context::ClientContext;
 
@@ -11,16 +12,21 @@ pub struct Timeout<S> {
     inner: S,
 }
 
-impl<Req, S> Service<ClientContext, Req> for Timeout<S>
+impl<Req, S, A> Service<ClientContext<A>, Req> for Timeout<S>
 where
     Req: 'static + Send,
-    S: Service<ClientContext, Req, Error = crate::ClientError> + 'static + Send + Sync,
+    S: Service<ClientContext<A>, Req, Error = crate::ClientError> + 'static + Send + Sync,
+    A: Addr,
 {
     type Response = S::Response;
 
     type Error = S::Error;
 
-    async fn call(&self, cx: &mut ClientContext, req: Req) -> Result<Self::Response, Self::Error> {
+    async fn call(
+        &self,
+        cx: &mut ClientContext<A>,
+        req: Req,
+    ) -> Result<Self::Response, Self::Error> {
         match cx.rpc_info.config().rpc_timeout() {
             Some(duration) => {
                 let start = std::time::Instant::now();

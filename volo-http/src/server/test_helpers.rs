@@ -4,6 +4,7 @@ use std::{convert::Infallible, fmt::Debug, marker::PhantomData};
 
 use http::method::Method;
 use motore::{layer::Layer, service::Service};
+use volo::net::Addr;
 
 use super::{
     IntoResponse,
@@ -55,9 +56,10 @@ where
 /// Volo-HTTP.
 ///
 /// For testing purposes, this function wraps [`Handler::into_service`] and is made public.
-pub fn to_service<H, T, B, E>(handler: H) -> HandlerService<H, T, B, E>
+pub fn to_service<H, T, B, E, A>(handler: H) -> HandlerService<H, T, B, E, A>
 where
-    H: Handler<T, B, E>,
+    H: Handler<T, B, E, A>,
+    A: Addr,
 {
     Handler::into_service(handler)
 }

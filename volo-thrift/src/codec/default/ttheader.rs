@@ -864,9 +864,10 @@ pub(crate) fn decode<Cx: ThriftContext>(
                         // if let Some(_host) = ad.split(':').next() {
                             // TODO: get_idc_from_ip and set tag
                         // }
-                        let maybe_addr = ad.parse::<SocketAddr>();
-                        if let Ok(addr) = maybe_addr {
-                            cx.rpc_info_mut().callee_mut().set_address(volo::net::Address::from(addr));
+                        // Fits a context only over socket addresses; the headers map is
+                        // consumed below, so nothing else can hold it.
+                        if let Ok(addr) = ad.parse::<SocketAddr>() {
+                            cx.rpc_info_mut().callee_mut().set_socket_addr(addr);
                         }
                     }
                     if let Some(crrst) = headers.remove(HEADER_CONNECTION_READY_TO_RESET) {
@@ -900,9 +901,10 @@ pub(crate) fn decode<Cx: ThriftContext>(
                         let caller = cx.rpc_info_mut().caller_mut();
                         caller.set_service_name(from_service);
                         if let Some(ad) = headers.remove(HEADER_TRANS_REMOTE_ADDR) {
-                            let addr = ad.parse::<SocketAddr>();
-                            if let Ok(addr) = addr {
-                                caller.set_address(volo::net::Address::from(addr));
+                            // Fits a context only over socket addresses; the headers map is
+                            // consumed below, so nothing else can hold it.
+                            if let Ok(addr) = ad.parse::<SocketAddr>() {
+                                caller.set_socket_addr(addr);
                             }
                         }
                     }
@@ -1011,7 +1013,7 @@ mod tests {
             .scope(RefCell::new(MetaInfo::default()), async {
                 for with_extra in [false, true] {
                     let mut cx = ServerContext(RpcCx::new(
-                        RpcInfo::with_role(Role::Server),
+                        RpcInfo::<_, SocketAddr>::with_role(Role::Server),
                         ServerCxInner {
                             msg_type: Some(TMessageType::Exception),
                             ..Default::default()
@@ -1033,8 +1035,11 @@ mod tests {
                     // The header must still carry the biz error to the client.
                     let mut bytes = dst.freeze();
                     let _len = bytes.get_u32();
-                    let mut client =
-                        ClientContext::new(1, RpcInfo::with_role(Role::Client), TMessageType::Call);
+                    let mut client = ClientContext::<SocketAddr>::new(
+                        1,
+                        RpcInfo::with_role(Role::Client),
+                        TMessageType::Call,
+                    );
                     decode(&mut client, &mut bytes).unwrap();
                     assert!(bytes.is_empty());
                     let biz = client

@@ -8,6 +8,7 @@ use std::{
 
 use http::uri::Uri;
 use motore::{layer::Layer, service::Service};
+use volo::net::Addr;
 
 use crate::{context::ServerContext, request::Request, response::Response};
 
@@ -118,16 +119,17 @@ pub(super) struct StripPrefix<S> {
     inner: S,
 }
 
-impl<S, B, E> Service<ServerContext, Request<B>> for StripPrefix<S>
+impl<S, B, E, A> Service<ServerContext<A>, Request<B>> for StripPrefix<S>
 where
-    S: Service<ServerContext, Request<B>, Response = Response, Error = E>,
+    S: Service<ServerContext<A>, Request<B>, Response = Response, Error = E>,
+    A: Addr,
 {
     type Response = Response;
     type Error = E;
 
     fn call(
         &self,
-        cx: &mut ServerContext,
+        cx: &mut ServerContext<A>,
         mut req: Request<B>,
     ) -> impl Future<Output = Result<Self::Response, Self::Error>> + Send {
         let mut uri = String::from("/");

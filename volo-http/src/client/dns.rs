@@ -3,6 +3,7 @@
 //! This module implements [`DnsResolver`] as a [`Discover`] for client.
 
 use std::{
+    marker::PhantomData,
     net::{IpAddr, SocketAddr},
     ops::Deref,
     sync::Arc,
@@ -19,7 +20,7 @@ use volo::{
     context::Endpoint,
     discovery::{Change, Discover, Instance},
     loadbalance::error::LoadBalanceError,
-    net::Address,
+    net::Addr,
 };
 
 use crate::error::client::{bad_host_name, no_address};
@@ -43,12 +44,25 @@ impl Deref for Port {
 }
 
 /// A service discover implementation for DNS.
-#[derive(Clone)]
-pub struct DnsResolver {
+///
+/// `A` is the address type of the instances it returns: [`SocketAddr`] by default, or any address
+/// type a resolved socket address converts into, such as the `Either` of a client that reaches
+/// another transport next to TCP.
+pub struct DnsResolver<A = SocketAddr> {
     resolver: TokioResolver,
+    _marker: PhantomData<fn() -> A>,
 }
 
-impl DnsResolver {
+impl<A> Clone for DnsResolver<A> {
+    fn clone(&self) -> Self {
+        Self {
+            resolver: self.resolver.clone(),
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<A> DnsResolver<A> {
     /// Build a new `DnsResolver` through `ResolverConfig` and `ResolverOpts`.
     ///
     /// For using system config, you can create a new instance by `DnsResolver::default()`.
@@ -70,7 +84,10 @@ impl DnsResolver {
         let resolver = Resolver::builder_with_config(config, TokioRuntimeProvider::default())
             .with_options(options)
             .build()?;
-        Ok(Self { resolver })
+        Ok(Self {
+            resolver,
+            _marker: PhantomData,
+        })
     }
 
     /// Build a resolver from the system configuration.
@@ -108,7 +125,7 @@ impl DnsResolver {
     }
 }
 
-impl Default for DnsResolver {
+impl<A> Default for DnsResolver<A> {
     /// Build a resolver from the system configuration.
     ///
     /// # Panics
@@ -133,21 +150,28 @@ pub struct DiscoverKey {
 
 impl DiscoverKey {
     /// Get [`DiscoverKey`] from an [`Endpoint`].
-    pub fn from_endpoint(ep: &Endpoint) -> Self {
+    pub fn from_endpoint<A>(ep: &Endpoint<A>) -> Self
+    where
+        A: Addr,
+    {
         let name = ep.service_name();
         let port = ep.get::<Port>().cloned().unwrap_or_default().0;
         Self { name, port }
     }
 }
 
-impl Discover for DnsResolver {
+impl<A> Discover for DnsResolver<A>
+where
+    A: Addr + From<SocketAddr>,
+{
+    type Address = A;
     type Key = DiscoverKey;
     type Error = LoadBalanceError;
 
     async fn discover<'s>(
         &'s self,
-        endpoint: &'s Endpoint,
-    ) -> Result<Vec<Arc<Instance>>, Self::Error> {
+        endpoint: &'s Endpoint<A>,
+    ) -> Result<Vec<Arc<Instance<A>>>, Self::Error> {
         if endpoint.address().is_some() {
             return Ok(Vec::new());
         }
@@ -163,7 +187,7 @@ impl Discover for DnsResolver {
         };
 
         if let Some(ip) = self.resolve(endpoint.service_name_ref()).await {
-            let address = Address::Ip(SocketAddr::new(ip, port));
+            let address = A::from(SocketAddr::new(ip, port));
             let instance = Instance {
                 address,
                 weight: 10,
@@ -177,11 +201,11 @@ impl Discover for DnsResolver {
         ))))
     }
 
-    fn key(&self, endpoint: &Endpoint) -> Self::Key {
+    fn key(&self, endpoint: &Endpoint<A>) -> Self::Key {
         DiscoverKey::from_endpoint(endpoint)
     }
 
-    fn watch(&self, _: Option<&[Self::Key]>) -> Option<Receiver<Change<Self::Key>>> {
+    fn watch(&self, _: Option<&[Self::Key]>) -> Option<Receiver<Change<Self::Key, A>>> {
         None
     }
 }
@@ -209,7 +233,7 @@ mod dns_tests {
             ),
         ] {
             let config = ResolverConfig::from_name_servers(vec![NameServerConfig::udp_and_tcp(ip)]);
-            let resolver =
+            let resolver: DnsResolver =
                 DnsResolver::from_system_config(config, ResolverOpts::default()).unwrap();
             assert_eq!(resolver.resolver.options().ip_strategy, expected);
         }
@@ -217,7 +241,7 @@ mod dns_tests {
 
     #[test]
     fn empty_system_config_returns_error() {
-        let error = DnsResolver::from_system_config(
+        let error = DnsResolver::<std::net::SocketAddr>::from_system_config(
             ResolverConfig::from_name_servers(Vec::new()),
             ResolverOpts::default(),
         )
@@ -231,7 +255,7 @@ mod dns_tests {
         let mut options = ResolverOpts::default();
         options.ip_strategy = LookupIpStrategy::Ipv4Only;
         options.edns0 = false;
-        let resolver =
+        let resolver: DnsResolver =
             DnsResolver::try_new(ResolverConfig::from_name_servers(Vec::new()), options).unwrap();
         assert_eq!(
             resolver.resolver.options().ip_strategy,
@@ -250,7 +274,7 @@ mod dns_tests {
 
     #[tokio::test]
     async fn static_resolve() {
-        let resolver = DnsResolver::default();
+        let resolver: DnsResolver = DnsResolver::default();
 
         assert_eq!(
             resolver.resolve("127.0.0.1").await,

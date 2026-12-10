@@ -60,11 +60,11 @@ entries:
 
 ## Thrift Backend (`thrift_backend.rs`)
 
-Implements `pilota_build::CodegenBackend` for Thrift services. Generates: `{ServiceName}Server`, `{ServiceName}Client`, `{ServiceName}GenericClient`, `{ServiceName}OneShotClient`, `{ServiceName}ClientBuilder`, `{ServiceName}RequestSend/Recv`, `{ServiceName}ResponseSend/Recv`. Supports exception handling, oneway methods, multi-service routing, and split file generation.
+Implements `pilota_build::CodegenBackend` for Thrift services. Generates: `{ServiceName}Server`, `{ServiceName}Client`, `{ServiceName}GenericClient`, `{ServiceName}OneShotClient`, `{ServiceName}ClientBuilder`, `{ServiceName}RequestSend/Recv`, `{ServiceName}ResponseSend/Recv`. Supports exception handling, oneway methods, multi-service routing, and split file generation. The generated client types are generic over the address type (`{ServiceName}Client<A = std::net::SocketAddr>`), the generated server impls serve `ServerContext<A>` for any `A: volo::net::Addr`, and `{ServiceName}Server::new` is generic over `A` so the listener passed to `run` fixes it.
 
 ## gRPC Backend (`grpc_backend.rs`)
 
-Implements `pilota_build::CodegenBackend` for gRPC services. Generates the same type pattern as Thrift (`Server`, `Client`, `GenericClient`, `OneShotClient`, `ClientBuilder`, `RequestSend/Recv`, `ResponseSend/Recv`). Supports client streaming, server streaming, and bidirectional streaming.
+Implements `pilota_build::CodegenBackend` for gRPC services. Generates the same type pattern as Thrift (`Server`, `Client`, `GenericClient`, `OneShotClient`, `ClientBuilder`, `RequestSend/Recv`, `ResponseSend/Recv`), generic over the address type the same way (`{ServiceName}Client<A = std::net::SocketAddr>`, server impls over `volo_grpc::context::ServerContext<A>`). Supports client streaming, server streaming, and bidirectional streaming.
 
 ## Workspace Support (`workspace.rs`)
 

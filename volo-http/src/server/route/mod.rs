@@ -8,10 +8,11 @@
 //! a router for routing method (GET, POST, ...) to [`Route`]s. [`Route`] is a handler or service
 //! for handling the request.
 
-use std::{convert::Infallible, future::Future, marker::PhantomData};
+use std::{convert::Infallible, future::Future, marker::PhantomData, net::SocketAddr};
 
 use http::status::StatusCode;
 use motore::{ServiceExt, layer::Layer, service::Service};
+use volo::net::Addr;
 
 use super::{IntoResponse, handler::Handler};
 use crate::{body::Body, context::ServerContext, request::Request, response::Response};
@@ -26,15 +27,20 @@ pub use self::{
 };
 
 /// The route service used for [`Router`].
-pub struct Route<B = Body, E = Infallible> {
-    inner: motore::service::BoxService<ServerContext, Request<B>, Response, E>,
+///
+/// `A` is the address type of the server's contexts; it defaults to [`SocketAddr`].
+pub struct Route<B = Body, E = Infallible, A: Addr = SocketAddr> {
+    inner: motore::service::BoxService<ServerContext<A>, Request<B>, Response, E>,
 }
 
-impl<B, E> Route<B, E> {
+impl<B, E, A> Route<B, E, A>
+where
+    A: Addr,
+{
     /// Create a new [`Route`] from a [`Service`].
     pub fn new<S>(inner: S) -> Self
     where
-        S: Service<ServerContext, Request<B>, Response = Response, Error = E>
+        S: Service<ServerContext<A>, Request<B>, Response = Response, Error = E>
             + Send
             + Sync
             + 'static,
@@ -46,33 +52,37 @@ impl<B, E> Route<B, E> {
     }
 }
 
-impl<B, E> Service<ServerContext, Request<B>> for Route<B, E> {
+impl<B, E, A> Service<ServerContext<A>, Request<B>> for Route<B, E, A>
+where
+    A: Addr,
+{
     type Response = Response;
     type Error = E;
 
     fn call(
         &self,
-        cx: &mut ServerContext,
+        cx: &mut ServerContext<A>,
         req: Request<B>,
     ) -> impl Future<Output = Result<Self::Response, Self::Error>> + Send {
         self.inner.call(cx, req)
     }
 }
 
-enum Fallback<B = Body, E = Infallible> {
-    Route(Route<B, E>),
+enum Fallback<B = Body, E = Infallible, A: Addr = SocketAddr> {
+    Route(Route<B, E, A>),
 }
 
-impl<B, E> Service<ServerContext, Request<B>> for Fallback<B, E>
+impl<B, E, A> Service<ServerContext<A>, Request<B>> for Fallback<B, E, A>
 where
     B: Send,
+    A: Addr,
 {
     type Response = Response;
     type Error = E;
 
     async fn call(
         &self,
-        cx: &mut ServerContext,
+        cx: &mut ServerContext<A>,
         req: Request<B>,
     ) -> Result<Self::Response, Self::Error> {
         match self {
@@ -81,10 +91,11 @@ where
     }
 }
 
-impl<B, E> Fallback<B, E>
+impl<B, E, A> Fallback<B, E, A>
 where
     B: Send + 'static,
     E: 'static,
+    A: Addr,
 {
     fn from_status_code(status: StatusCode) -> Self {
         Self::from_service(RouteForStatusCode::new(status))
@@ -92,7 +103,7 @@ where
 
     fn from_handler<H, T>(handler: H) -> Self
     where
-        H: Handler<T, B, E> + Clone + Send + Sync + 'static,
+        H: Handler<T, B, E, A> + Clone + Send + Sync + 'static,
         T: 'static,
     {
         Self::from_service(handler.into_service())
@@ -100,7 +111,7 @@ where
 
     fn from_service<S>(service: S) -> Self
     where
-        S: Service<ServerContext, Request<B>, Error = E> + Send + Sync + 'static,
+        S: Service<ServerContext<A>, Request<B>, Error = E> + Send + Sync + 'static,
         S::Response: IntoResponse,
     {
         Self::Route(Route::new(
@@ -108,23 +119,23 @@ where
         ))
     }
 
-    fn map<F, B2, E2>(self, f: F) -> Fallback<B2, E2>
+    fn map<F, B2, E2>(self, f: F) -> Fallback<B2, E2, A>
     where
-        F: FnOnce(Route<B, E>) -> Route<B2, E2> + Clone + 'static,
+        F: FnOnce(Route<B, E, A>) -> Route<B2, E2, A> + Clone + 'static,
     {
         match self {
             Self::Route(route) => Fallback::Route(f(route)),
         }
     }
 
-    fn layer<L, B2, E2>(self, l: L) -> Fallback<B2, E2>
+    fn layer<L, B2, E2>(self, l: L) -> Fallback<B2, E2, A>
     where
-        L: Layer<Route<B, E>> + Clone + Send + Sync + 'static,
-        L::Service: Service<ServerContext, Request<B2>, Error = E2> + Send + Sync + 'static,
-        <L::Service as Service<ServerContext, Request<B2>>>::Response: IntoResponse,
+        L: Layer<Route<B, E, A>> + Clone + Send + Sync + 'static,
+        L::Service: Service<ServerContext<A>, Request<B2>, Error = E2> + Send + Sync + 'static,
+        <L::Service as Service<ServerContext<A>, Request<B2>>>::Response: IntoResponse,
         B2: 'static,
     {
-        self.map(move |route: Route<B, E>| {
+        self.map(move |route: Route<B, E, A>| {
             Route::new(
                 l.clone()
                     .layer(route)
@@ -157,16 +168,17 @@ impl<B, E> RouteForStatusCode<B, E> {
     }
 }
 
-impl<B, E> Service<ServerContext, Request<B>> for RouteForStatusCode<B, E>
+impl<B, E, A> Service<ServerContext<A>, Request<B>> for RouteForStatusCode<B, E>
 where
     B: Send,
+    A: Addr,
 {
     type Response = Response;
     type Error = E;
 
     async fn call(
         &self,
-        _: &mut ServerContext,
+        _: &mut ServerContext<A>,
         _: Request<B>,
     ) -> Result<Self::Response, Self::Error> {
         Ok(self.status.into_response())

@@ -27,6 +27,7 @@ use std::{
 
 use http::{header::HeaderValue, status::StatusCode};
 use motore::service::Service;
+use volo::net::Addr;
 
 use super::FileResponse;
 use crate::{context::ServerContext, request::Request, response::Response, server::IntoResponse};
@@ -74,17 +75,18 @@ impl<E> ServeDir<E, fn(&Path) -> HeaderValue> {
     }
 }
 
-impl<B, E, F> Service<ServerContext, Request<B>> for ServeDir<E, F>
+impl<B, E, F, A> Service<ServerContext<A>, Request<B>> for ServeDir<E, F>
 where
     B: Send,
     F: Fn(&Path) -> HeaderValue + Sync,
+    A: Addr,
 {
     type Response = Response;
     type Error = E;
 
     async fn call(
         &self,
-        _: &mut ServerContext,
+        _: &mut ServerContext<A>,
         req: Request<B>,
     ) -> Result<Self::Response, Self::Error> {
         // Get relative path from uri

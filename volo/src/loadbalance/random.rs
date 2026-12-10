@@ -1,4 +1,4 @@
-use std::{hash::Hash, sync::Arc};
+use std::{hash::Hash, net::SocketAddr, sync::Arc};
 
 use dashmap::{DashMap, mapref::entry::Entry};
 use rand::Rng;
@@ -7,15 +7,18 @@ use super::{LoadBalance, error::LoadBalanceError};
 use crate::{
     context::Endpoint,
     discovery::{Change, Discover, Instance},
-    net::Address,
+    net::Addr,
 };
 
 #[inline]
-fn pick_one(
+fn pick_one<A>(
     sum_of_weight: usize,
     prefix_sum_of_weights: &[usize],
-    instances: &[Arc<Instance>],
-) -> Option<(usize, Arc<Instance>)> {
+    instances: &[Arc<Instance<A>>],
+) -> Option<(usize, Arc<Instance<A>>)>
+where
+    A: Addr,
+{
     if sum_of_weight == 0 {
         return None;
     }
@@ -30,15 +33,18 @@ fn pick_one(
 }
 
 #[derive(Debug)]
-pub struct InstancePicker {
-    shared_instances: Arc<WeightedInstances>,
+pub struct InstancePicker<A: Addr = SocketAddr> {
+    shared_instances: Arc<WeightedInstances<A>>,
     sum_of_weights: usize,
     last_offset: Option<usize>,
     iter_times: usize,
 }
 
-impl Iterator for InstancePicker {
-    type Item = Address;
+impl<A> Iterator for InstancePicker<A>
+where
+    A: Addr,
+{
+    type Item = A;
 
     fn next(&mut self) -> Option<Self::Item> {
         let shared_instances = &self.shared_instances.instances;
@@ -70,14 +76,17 @@ impl Iterator for InstancePicker {
 }
 
 #[derive(Debug, Clone)]
-struct WeightedInstances {
+struct WeightedInstances<A: Addr> {
     sum_of_weights: usize,
     prefix_sum_of_weights: Vec<usize>,
-    instances: Vec<Arc<Instance>>,
+    instances: Vec<Arc<Instance<A>>>,
 }
 
-impl From<Vec<Arc<Instance>>> for WeightedInstances {
-    fn from(instances: Vec<Arc<Instance>>) -> Self {
+impl<A> From<Vec<Arc<Instance<A>>>> for WeightedInstances<A>
+where
+    A: Addr,
+{
+    fn from(instances: Vec<Arc<Instance<A>>>) -> Self {
         let mut sum_of_weights = 0;
         let mut prefix_sum_of_weights = Vec::with_capacity(instances.len());
         for instance in instances.iter() {
@@ -92,21 +101,23 @@ impl From<Vec<Arc<Instance>>> for WeightedInstances {
     }
 }
 
+/// Weighted random load balancing over a [`Discover`] with key `K` and address type `A`.
 #[derive(Debug, Clone)]
-pub struct WeightedRandomBalance<K>
+pub struct WeightedRandomBalance<K, A: Addr = SocketAddr>
 where
     K: Hash + PartialEq + Eq + Send + Sync + 'static,
 {
-    router: DashMap<K, Arc<WeightedInstances>>,
+    router: DashMap<K, Arc<WeightedInstances<A>>>,
 }
 
-impl<K> WeightedRandomBalance<K>
+impl<K, A> WeightedRandomBalance<K, A>
 where
     K: Hash + PartialEq + Eq + Send + Sync + 'static,
+    A: Addr,
 {
     pub fn with_discover<D>(_: &D) -> Self
     where
-        D: Discover<Key = K>,
+        D: Discover<Key = K, Address = A>,
     {
         Self {
             router: DashMap::new(),
@@ -120,24 +131,25 @@ where
     }
 }
 
-impl<K> Default for WeightedRandomBalance<K>
+impl<K, A> Default for WeightedRandomBalance<K, A>
 where
     K: Hash + PartialEq + Eq + Send + Sync + 'static,
+    A: Addr,
 {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<D> LoadBalance<D> for WeightedRandomBalance<D::Key>
+impl<D> LoadBalance<D> for WeightedRandomBalance<D::Key, D::Address>
 where
     D: Discover,
 {
-    type InstanceIter = InstancePicker;
+    type InstanceIter = InstancePicker<D::Address>;
 
     async fn get_picker<'future>(
         &'future self,
-        endpoint: &'future Endpoint,
+        endpoint: &'future Endpoint<D::Address>,
         discover: &'future D,
     ) -> Result<Self::InstanceIter, LoadBalanceError> {
         let key = discover.key(endpoint);
@@ -162,7 +174,7 @@ where
         })
     }
 
-    fn rebalance(&self, changes: Change<D::Key>) {
+    fn rebalance(&self, changes: Change<D::Key, D::Address>) {
         if let Entry::Occupied(entry) = self.router.entry(changes.key.clone()) {
             entry.replace_entry(Arc::new(WeightedInstances::from(changes.all)));
         }

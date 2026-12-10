@@ -71,7 +71,7 @@ where
 #[cfg(feature = "server")]
 mod server {
     use http::{StatusCode, request::Parts};
-    use volo::context::Context;
+    use volo::{context::Context, net::Addr};
 
     use super::Extension;
     use crate::{
@@ -80,14 +80,15 @@ mod server {
         server::{IntoResponse, extract::FromContext},
     };
 
-    impl<T> FromContext for Extension<T>
+    impl<T, A> FromContext<A> for Extension<T>
     where
         T: Clone + Send + Sync + 'static,
+        A: Addr,
     {
         type Rejection = ExtensionRejection;
 
         async fn from_context(
-            cx: &mut ServerContext,
+            cx: &mut ServerContext<A>,
             _parts: &mut Parts,
         ) -> Result<Self, Self::Rejection> {
             cx.extensions()

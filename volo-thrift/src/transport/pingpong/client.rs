@@ -1,7 +1,13 @@
 use std::{io, marker::PhantomData};
 
-use motore::service::{Service, UnaryService};
-use volo::net::{Address, dial::MakeTransport};
+use motore::{
+    layer::Layer,
+    service::{Service, UnaryService},
+};
+use volo::net::{
+    dial::{MakeTransport, TransportCapabilities},
+    ext::{AsyncExt, ConnHandle},
+};
 
 use crate::{
     EntryMessage, ThriftMessage,
@@ -9,7 +15,8 @@ use crate::{
     context::ClientContext,
     protocol::TMessageType,
     transport::{
-        dial::TransportAcquirer,
+        dial::{Acquire, DialCapabilities, TransportAcquirer},
+        fallback::{Fallback, FallbackAcquireLayer, FallbackAcquirer},
         pingpong::thrift_transport::ThriftTransport,
         pool::{Config, Ver},
     },
@@ -40,28 +47,46 @@ where
     }
 }
 
-impl<MkT, MkC> UnaryService<Address> for MakeClientTransport<MkT, MkC>
+impl<MkT, MkC> UnaryService<MkT::Address> for MakeClientTransport<MkT, MkC>
 where
     MkT: MakeTransport,
     MkC: MakeCodec<MkT::ReadHalf, MkT::WriteHalf> + Sync,
 {
-    type Response = ThriftTransport<MkC::Encoder, MkC::Decoder>;
+    type Response =
+        ThriftTransport<MkC::Encoder, MkC::Decoder, <MkT::ReadHalf as AsyncExt>::Handle>;
     type Error = io::Error;
 
     #[inline]
-    async fn call(&self, target: Address) -> Result<Self::Response, Self::Error> {
+    async fn call(&self, target: MkT::Address) -> Result<Self::Response, Self::Error> {
         let make_transport = self.make_transport.clone();
         let (rh, wh) = make_transport.make_transport(target).await?;
         Ok(ThriftTransport::new(rh, wh, self.make_codec.clone()))
     }
 }
 
+impl<MkT, MkC> DialCapabilities<MkT::Address> for MakeClientTransport<MkT, MkC>
+where
+    MkT: MakeTransport,
+    MkC: MakeCodec<MkT::ReadHalf, MkT::WriteHalf>,
+{
+    #[inline]
+    fn capabilities(&self, addr: &MkT::Address) -> TransportCapabilities {
+        self.make_transport.capabilities(addr)
+    }
+}
+
+/// The acquirer of a ping-pong client: the single-address acquirer under the address fallback.
+type ClientAcquirer<MkT, MkC> = FallbackAcquirer<
+    TransportAcquirer<MakeClientTransport<MkT, MkC>, <MkT as MakeTransport>::Address>,
+    <MkT as MakeTransport>::Address,
+>;
+
 pub struct Client<Resp, MkT, MkC>
 where
     MkT: MakeTransport,
     MkC: MakeCodec<MkT::ReadHalf, MkT::WriteHalf> + Sync,
 {
-    acquirer: TransportAcquirer<MakeClientTransport<MkT, MkC>>,
+    acquirer: ClientAcquirer<MkT, MkC>,
     _marker: PhantomData<Resp>,
 }
 
@@ -85,15 +110,26 @@ where
 {
     pub fn new(make_transport: MkT, pool_cfg: Option<Config>, make_codec: MkC) -> Self {
         let make_transport = MakeClientTransport::new(make_transport, make_codec);
-        let acquirer = TransportAcquirer::new(make_transport, pool_cfg);
+        let acquirer =
+            FallbackAcquireLayer::new(None).layer(TransportAcquirer::new(make_transport, pool_cfg));
         Client {
             acquirer,
             _marker: PhantomData,
         }
     }
+
+    /// Falls back to another address when no transport to the primary can be acquired; see
+    /// [`ClientBuilder::with_fallback`](crate::client::ClientBuilder::with_fallback).
+    pub(crate) fn with_fallback(self, fallback: Option<Fallback<MkT::Address>>) -> Self {
+        Client {
+            acquirer: FallbackAcquireLayer::new(fallback).layer(self.acquirer.into_inner()),
+            _marker: self._marker,
+        }
+    }
 }
 
-impl<Req, Resp, MkT, MkC> Service<ClientContext, ThriftMessage<Req>> for Client<Resp, MkT, MkC>
+impl<Req, Resp, MkT, MkC> Service<ClientContext<MkT::Address>, ThriftMessage<Req>>
+    for Client<Resp, MkT, MkC>
 where
     Req: Send + 'static + EntryMessage,
     Resp: EntryMessage + Sync,
@@ -107,19 +143,13 @@ where
     #[inline]
     async fn call(
         &self,
-        cx: &mut ClientContext,
+        cx: &mut ClientContext<MkT::Address>,
         req: ThriftMessage<Req>,
     ) -> Result<Self::Response, Self::Error> {
         let oneway = cx.message_type == TMessageType::OneWay;
-        // Acquire happens before `send`; the candidate walk and stats live in the acquirer.
+        // Acquire happens before `send`, and so does any address fallback: the acquirer is the
+        // only thing that may try another address, and it never sees the request.
         let mut acquired = self.acquirer.acquire(cx, Ver::PingPong).await?;
-        // `send` may be cancelled by an outer timeout. Keep a clone of the shmipc stream in a
-        // guard so cancellation closes it instead of leaving it in the session map forever.
-        #[cfg(feature = "shmipc")]
-        let mut shmipc_close_guard = {
-            let helper = acquired.transport().shmipc_helper();
-            helper.available().then(|| helper.close_guard())
-        };
         let resp = acquired.transport_mut().send(cx, req, oneway).await;
         if let Ok(None) = resp {
             if !oneway {
@@ -134,299 +164,333 @@ where
                 ));
             }
         }
-        // Shmipc manages its own stream pool; recycle only completed calls.
-        #[cfg(feature = "shmipc")]
-        {
-            let helper = acquired.transport().shmipc_helper();
-            if helper.available() {
-                // A failed send can leave data in shmipc's send buffer (for example after a
-                // persistent QueueFull). Only a completed RPC is safe to recycle; on error the
-                // armed guard closes the stream and reclaims its buffers.
-                if resp.is_ok() {
-                    helper.reuse().await;
-                    if let Some(guard) = shmipc_close_guard.take() {
-                        guard.disarm();
-                    }
-                }
-            } else if cx.transport.should_reuse && resp.is_ok() {
+        // Only a completed call keeps its connection. A failed call can leave data in the
+        // transport's send buffer (for example after a persistent shmipc QueueFull), so it drops
+        // the connection instead, as does a call cancelled by an outer timeout; a transport that
+        // pools connections itself closes a dropped connection that was not recycled.
+        if resp.is_ok() {
+            let handle = acquired.transport().handle();
+            if handle.manages_own_pool() {
+                handle.recycle().await;
+            } else if cx.transport.should_reuse {
                 acquired.reuse().await;
             }
-        }
-        #[cfg(not(feature = "shmipc"))]
-        if cx.transport.should_reuse && resp.is_ok() {
-            acquired.reuse().await;
         }
 
         resp
     }
 }
 
-#[cfg(all(test, feature = "shmipc", target_os = "linux"))]
+#[cfg(test)]
 mod tests {
+    //! The lifecycle obligations of the pingpong client towards a transport that pools
+    //! connections itself, checked without a real transport: recycle exactly once after a
+    //! completed call, never after a failure, and drop every IO object when a call is cancelled,
+    //! which is what such a transport relies on to close an unfinished connection.
+
     use std::{
         cell::RefCell,
         io,
-        os::unix::net::SocketAddr,
-        path::PathBuf,
-        sync::{Arc, Mutex},
+        pin::Pin,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        task::{Context, Poll},
         time::Duration,
     };
 
-    use motore::service::{Service, UnaryService};
-    use pilota::thrift::ThriftException;
-    use tokio::{
-        io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-        time::timeout,
+    use bytes::Bytes;
+    use motore::service::Service;
+    use pilota::thrift::{
+        ApplicationException, ApplicationExceptionKind, TMessageType, ThriftException,
     };
+    use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf, Ready};
     use volo::{
-        context::{Context, Role, RpcInfo},
+        context::{Context as _, Role, RpcInfo},
         net::{
-            Address,
-            conn::{OwnedReadHalf, OwnedWriteHalf},
-            dial::MakeTransport,
-            ext::AsyncExt,
-            shmipc::{Listener, addr::ShmipcMakeTransport},
+            conn::Connection,
+            dial::{MakeTransport, TransportCapabilities},
+            ext::{AsyncExt, ConnHandle},
         },
     };
 
     use super::Client;
     use crate::{
-        Bytes, EntryMessage, ThriftMessage,
-        codec::{Decoder, DefaultMakeCodec, Encoder, MakeCodec},
-        context::{ClientContext, Config, ThriftContext},
-        protocol::TMessageType,
+        EntryMessage, ThriftMessage,
+        codec::{Decoder, Encoder, MakeCodec},
+        context::{ClientContext, Config, ServerContext, ThriftContext},
     };
 
-    #[derive(Clone)]
-    struct OneShotTransport {
-        halves: Arc<Mutex<Option<(OwnedReadHalf, OwnedWriteHalf)>>>,
+    /// How the scripted transport and codec behave for one call.
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Reply,
+        SendError,
+        DecodeError,
+        Eof,
+        PendingReceive,
+        PendingRecycle,
     }
 
-    impl MakeTransport for OneShotTransport {
-        type ReadHalf = OwnedReadHalf;
-        type WriteHalf = OwnedWriteHalf;
-
-        async fn make_transport(
-            &self,
-            _addr: Address,
-        ) -> io::Result<(Self::ReadHalf, Self::WriteHalf)> {
-            self.halves.lock().unwrap().take().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotConnected, "transport already taken")
-            })
-        }
-
-        fn set_connect_timeout(&mut self, _timeout: Option<Duration>) {}
-
-        fn set_read_timeout(&mut self, _timeout: Option<Duration>) {}
-
-        fn set_write_timeout(&mut self, _timeout: Option<Duration>) {}
+    struct State {
+        mode: Mode,
+        recycles_started: AtomicUsize,
+        recycles_completed: AtomicUsize,
+        dropped_io: AtomicUsize,
     }
 
-    struct SocketCleanup(PathBuf);
+    /// One IO half. Dropping it is what a transport relies on for cleanup, so it is counted.
+    struct Io(Arc<State>);
 
-    impl Drop for SocketCleanup {
+    impl Drop for Io {
         fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
+            self.0.dropped_io.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    impl AsyncRead for Io {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Io {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncExt for Io {
+        type Handle = Handle;
+
+        async fn ready(&self, _: Interest) -> io::Result<Ready> {
+            Ok(Ready::READABLE)
+        }
+
+        fn handle(&self) -> Handle {
+            Handle(self.0.clone())
+        }
+    }
+
+    /// The handle of a transport that pools connections itself.
+    struct Handle(Arc<State>);
+
+    impl ConnHandle for Handle {
+        fn manages_own_pool(&self) -> bool {
+            true
+        }
+
+        fn supports_multiplex(&self) -> bool {
+            false
+        }
+
+        async fn recycle(&self) {
+            self.0.recycles_started.fetch_add(1, Ordering::Relaxed);
+            if matches!(self.0.mode, Mode::PendingRecycle) {
+                std::future::pending::<()>().await;
+            }
+            self.0.recycles_completed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    struct Conn(Io, Io);
+
+    impl Connection for Conn {
+        type Address = String;
+        type ReadHalf = Io;
+        type WriteHalf = Io;
+
+        fn peer_addr(&self) -> Option<String> {
+            None
+        }
+
+        fn into_split(self) -> (Io, Io) {
+            (self.0, self.1)
         }
     }
 
     #[derive(Clone)]
-    struct WriteThenFailMakeCodec;
+    struct Transport(Arc<State>);
 
-    struct WriteThenFailEncoder<W> {
-        writer: W,
+    impl MakeTransport for Transport {
+        type Address = String;
+        type Conn = Conn;
+        type ReadHalf = Io;
+        type WriteHalf = Io;
+
+        async fn make_connection(&self, _: String) -> io::Result<Conn> {
+            Ok(Conn(Io(self.0.clone()), Io(self.0.clone())))
+        }
+
+        fn set_connect_timeout(&mut self, _: Option<Duration>) {}
+
+        fn set_read_timeout(&mut self, _: Option<Duration>) {}
+
+        fn set_write_timeout(&mut self, _: Option<Duration>) {}
+
+        fn capabilities(&self, _: &String) -> TransportCapabilities {
+            TransportCapabilities {
+                manages_own_pool: true,
+                supports_multiplex: false,
+            }
+        }
     }
 
-    impl<W> Encoder for WriteThenFailEncoder<W>
-    where
-        W: AsyncWrite + AsyncExt + Unpin + Send + Sync + 'static,
-    {
-        async fn encode<Req: Send + EntryMessage, Cx: ThriftContext>(
+    /// A codec whose outcome is scripted by the mode, so no bytes have to be valid Thrift.
+    #[derive(Clone)]
+    struct Codec;
+
+    struct Writer(Io);
+
+    struct Reader(Io);
+
+    impl MakeCodec<Io, Io> for Codec {
+        type Decoder = Reader;
+        type Encoder = Writer;
+
+        fn make_codec(&self, reader: Io, writer: Io) -> (Writer, Reader) {
+            (Writer(writer), Reader(reader))
+        }
+    }
+
+    impl Encoder for Writer {
+        async fn encode<Req, Cx>(
             &mut self,
-            _cx: &mut Cx,
-            _msg: ThriftMessage<Req>,
-        ) -> Result<(), ThriftException> {
-            self.writer.write_all(b"buffered but unsent").await?;
-            Err(io::Error::other("injected send failure").into())
-        }
-
-        fn shmipc_helper(&self) -> volo::net::shmipc::ShmipcHelper {
-            self.writer.shmipc_helper()
+            _: &mut Cx,
+            _: ThriftMessage<Req>,
+        ) -> Result<(), ThriftException>
+        where
+            Req: Send + EntryMessage,
+            Cx: ThriftContext,
+        {
+            match self.0.0.mode {
+                Mode::SendError => {
+                    Err(io::Error::new(io::ErrorKind::ConnectionReset, "send failed").into())
+                }
+                _ => Ok(()),
+            }
         }
     }
 
-    struct UnreachableDecoder<R> {
-        reader: R,
-    }
-
-    impl<R> Decoder for UnreachableDecoder<R>
-    where
-        R: AsyncRead + AsyncExt + Unpin + Send + Sync + 'static,
-    {
-        async fn decode<Msg: Send + EntryMessage, Cx: ThriftContext>(
+    impl Decoder for Reader {
+        async fn decode<Msg, Cx>(
             &mut self,
-            _cx: &mut Cx,
-        ) -> Result<Option<ThriftMessage<Msg>>, ThriftException> {
-            unreachable!("send failure must bypass decode")
-        }
-
-        fn shmipc_helper(&self) -> volo::net::shmipc::ShmipcHelper {
-            self.reader.shmipc_helper()
-        }
-    }
-
-    impl<R, W> MakeCodec<R, W> for WriteThenFailMakeCodec
-    where
-        R: AsyncRead + AsyncExt + Unpin + Send + Sync + 'static,
-        W: AsyncWrite + AsyncExt + Unpin + Send + Sync + 'static,
-    {
-        type Encoder = WriteThenFailEncoder<W>;
-        type Decoder = UnreachableDecoder<R>;
-
-        fn make_codec(&self, reader: R, writer: W) -> (Self::Encoder, Self::Decoder) {
-            (
-                WriteThenFailEncoder { writer },
-                UnreachableDecoder { reader },
-            )
+            _: &mut Cx,
+        ) -> Result<Option<ThriftMessage<Msg>>, ThriftException>
+        where
+            Msg: Send + EntryMessage,
+            Cx: ThriftContext,
+        {
+            match self.0.0.mode {
+                Mode::Eof => Ok(None),
+                Mode::DecodeError => {
+                    Err(io::Error::new(io::ErrorKind::ConnectionReset, "decode failed").into())
+                }
+                Mode::PendingReceive => std::future::pending().await,
+                // A decoded reply; that it carries an exception is the application's business.
+                _ => Ok(Some(ThriftMessage::mk_server_resp(
+                    &ServerContext::<std::net::SocketAddr>::default(),
+                    Err(ApplicationException::new(
+                        ApplicationExceptionKind::UNKNOWN,
+                        "a decoded reply",
+                    )),
+                ))),
+            }
         }
     }
 
-    #[tokio::test]
-    async fn failed_call_does_not_reuse_shmipc_stream_with_unsent_data() {
-        let path = std::env::temp_dir().join(format!(
-            "volo_failed_shmipc_call_{}.sock",
-            std::process::id()
-        ));
-        let _cleanup = SocketCleanup(path.clone());
-        let _ = std::fs::remove_file(&path);
-        let shmipc_addr = volo::net::shmipc::Address::from(
-            SocketAddr::from_pathname(&path).expect("valid socket path"),
-        );
-        let _listener = Listener::listen(shmipc_addr.clone(), None)
-            .await
-            .expect("listen on shmipc socket");
+    /// Runs one call in `mode` and checks that both IO halves are gone afterwards.
+    async fn exercise(mode: Mode, oneway: bool) -> Arc<State> {
+        let state = Arc::new(State {
+            mode,
+            recycles_started: AtomicUsize::new(0),
+            recycles_completed: AtomicUsize::new(0),
+            dropped_io: AtomicUsize::new(0),
+        });
+        let client: Client<Bytes, _, _> = Client::new(Transport(state.clone()), None, Codec);
 
-        let stream = ShmipcMakeTransport::new()
-            .call(shmipc_addr.clone())
-            .await
-            .expect("connect shmipc stream");
-        let failed_stream_addr = stream.peer_addr();
-        let (read_half, write_half) = stream.into_split();
-        let halves = Arc::new(Mutex::new(Some((
-            OwnedReadHalf::Shmipc(read_half),
-            OwnedWriteHalf::Shmipc(write_half),
-        ))));
-        let client: Client<Bytes, _, _> =
-            Client::new(OneShotTransport { halves }, None, WriteThenFailMakeCodec);
-
-        let mut cx = ClientContext::new(
-            1,
-            RpcInfo::<Config>::with_role(Role::Client),
-            TMessageType::Call,
+        let mut cx = ClientContext::<String>::new(
+            0,
+            RpcInfo::<Config, String>::with_role(Role::Client),
+            if oneway {
+                TMessageType::OneWay
+            } else {
+                TMessageType::Call
+            },
         );
         cx.rpc_info_mut()
             .callee_mut()
-            .set_address(Address::Shmipc(shmipc_addr.clone()));
-        let req = ThriftMessage::mk_client_msg(&cx, Bytes::new());
-
-        let result = metainfo::METAINFO
-            .scope(
-                RefCell::new(metainfo::MetaInfo::default()),
-                client.call(&mut cx, req),
-            )
-            .await;
-        assert!(result.is_err(), "the injected send failure must propagate");
-
-        let next_stream = ShmipcMakeTransport::new()
-            .call(shmipc_addr)
-            .await
-            .expect("connect another shmipc stream");
-        assert_ne!(
-            next_stream.peer_addr(),
-            failed_stream_addr,
-            "a stream with unsent data must not return to the session pool"
-        );
-        next_stream
-            .helper()
-            .close()
-            .await
-            .expect("close replacement stream");
-    }
-
-    #[tokio::test]
-    async fn cancelled_call_closes_shmipc_stream() {
-        let path = std::env::temp_dir().join(format!(
-            "volo_cancelled_shmipc_call_{}.sock",
-            std::process::id()
-        ));
-        let _cleanup = SocketCleanup(path.clone());
-        let _ = std::fs::remove_file(&path);
-        let shmipc_addr = volo::net::shmipc::Address::from(
-            SocketAddr::from_pathname(&path).expect("valid socket path"),
-        );
-        let mut listener = Listener::listen(shmipc_addr.clone(), None)
-            .await
-            .expect("listen on shmipc socket");
-        let mut accept = tokio::spawn(async move { listener.accept().await });
-
-        let stream = ShmipcMakeTransport::new()
-            .call(shmipc_addr.clone())
-            .await
-            .expect("connect shmipc stream");
-        let (read_half, write_half) = stream.into_split();
-        let halves = Arc::new(Mutex::new(Some((
-            OwnedReadHalf::Shmipc(read_half),
-            OwnedWriteHalf::Shmipc(write_half),
-        ))));
-        let client: Client<Bytes, _, _> = Client::new(
-            OneShotTransport { halves },
-            None,
-            DefaultMakeCodec::default(),
-        );
-
-        let mut cx = ClientContext::new(
-            1,
-            RpcInfo::<Config>::with_role(Role::Client),
-            TMessageType::Call,
-        );
-        cx.rpc_info_mut()
-            .callee_mut()
-            .set_address(Address::Shmipc(shmipc_addr));
+            .set_address("peer".to_owned());
         let req = ThriftMessage::mk_client_msg(&cx, Bytes::new());
 
         let mut call = Box::pin(metainfo::METAINFO.scope(
             RefCell::new(metainfo::MetaInfo::default()),
             client.call(&mut cx, req),
         ));
-        let mut peer = timeout(Duration::from_secs(1), async {
-            tokio::select! {
-                result = &mut call => panic!("RPC completed before cancellation: {result:?}"),
-                accepted = &mut accept => accepted
-                    .expect("accept task should not panic")
-                    .expect("accept shmipc stream"),
+        match mode {
+            Mode::PendingReceive | Mode::PendingRecycle => {
+                assert!(futures::poll!(&mut call).is_pending());
+                drop(call);
             }
-        })
-        .await
-        .expect("server should receive the request");
-
-        assert!(
-            timeout(Duration::ZERO, call).await.is_err(),
-            "the RPC must still be waiting for a response when it is cancelled"
-        );
-
-        let mut request = Vec::new();
-        let read_result = timeout(Duration::from_secs(1), peer.read_to_end(&mut request))
-            .await
-            .expect("cancelled client should close the stream");
-        if let Err(err) = read_result {
-            // Older shmipc releases report their EndOfStream marker as UnexpectedEof.
-            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+            Mode::Reply => assert!(call.await.is_ok()),
+            _ => assert!(call.await.is_err()),
         }
-        assert!(
-            !request.is_empty(),
-            "server should receive the encoded request"
-        );
 
-        peer.helper().close().await.expect("close server stream");
+        assert_eq!(
+            state.dropped_io.load(Ordering::Relaxed),
+            2,
+            "both IO halves are dropped once the call is over"
+        );
+        state
+    }
+
+    #[tokio::test]
+    async fn completed_calls_recycle_the_connection_once() {
+        for oneway in [false, true] {
+            let state = exercise(Mode::Reply, oneway).await;
+            assert_eq!(state.recycles_started.load(Ordering::Relaxed), 1);
+            assert_eq!(state.recycles_completed.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_and_cancelled_calls_drop_the_connection_without_recycling() {
+        for mode in [
+            Mode::SendError,
+            Mode::DecodeError,
+            Mode::Eof,
+            Mode::PendingReceive,
+        ] {
+            let state = exercise(mode, false).await;
+            assert_eq!(
+                state.recycles_started.load(Ordering::Relaxed),
+                0,
+                "a connection whose call did not complete is dropped, never recycled"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_recycle_still_drops_the_connection() {
+        let state = exercise(Mode::PendingRecycle, false).await;
+        assert_eq!(state.recycles_started.load(Ordering::Relaxed), 1);
+        assert_eq!(state.recycles_completed.load(Ordering::Relaxed), 0);
     }
 }

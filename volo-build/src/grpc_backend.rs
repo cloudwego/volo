@@ -571,29 +571,29 @@ impl CodegenBackend for VoloGrpcBackend {
 
             pub struct {mk_client_name};
 
-            pub type {client_name} = {generic_client_name}<::volo::service::BoxCloneService<::volo_grpc::context::ClientContext, ::volo_grpc::Request<{req_enum_name_send}>, ::volo_grpc::Response<{resp_enum_name_recv}>, ::volo_grpc::Status>>;
+            pub type {client_name}<A = ::std::net::SocketAddr> = {generic_client_name}<::volo::service::BoxCloneService<::volo_grpc::context::ClientContext<A>, ::volo_grpc::Request<{req_enum_name_send}>, ::volo_grpc::Response<{resp_enum_name_recv}>, ::volo_grpc::Status>, A>;
 
-            impl<S> ::volo::client::MkClient<::volo_grpc::Client<S>> for {mk_client_name} {{
-                type Target = {generic_client_name}<S>;
-                fn mk_client(&self, service: ::volo_grpc::Client<S>) -> Self::Target {{
+            impl<S, A> ::volo::client::MkClient<::volo_grpc::Client<S, A>> for {mk_client_name} where A: ::volo::net::Addr {{
+                type Target = {generic_client_name}<S, A>;
+                fn mk_client(&self, service: ::volo_grpc::Client<S, A>) -> Self::Target {{
                     {generic_client_name}(service)
                 }}
             }}
 
             #[derive(Clone)]
-            pub struct {generic_client_name}<S>(pub ::volo_grpc::Client<S>);
+            pub struct {generic_client_name}<S, A: ::volo::net::Addr = ::std::net::SocketAddr>(pub ::volo_grpc::Client<S, A>);
 
-            pub struct {oneshot_client_name}<S>(pub ::volo_grpc::Client<S>);
+            pub struct {oneshot_client_name}<S, A: ::volo::net::Addr = ::std::net::SocketAddr>(pub ::volo_grpc::Client<S, A>);
 
-            impl<S> {generic_client_name}<S> where S: ::volo::service::Service<::volo_grpc::context::ClientContext, ::volo_grpc::Request<{req_enum_name_send}>, Response=::volo_grpc::Response<{resp_enum_name_recv}>, Error = ::volo_grpc::Status> + Sync + Send + 'static {{
-                pub fn with_callopt<Opt: ::volo::client::Apply<::volo_grpc::context::ClientContext>>(self, opt: Opt) -> {oneshot_client_name}<::volo::client::WithOptService<S, Opt>> {{
+            impl<S, A> {generic_client_name}<S, A> where S: ::volo::service::Service<::volo_grpc::context::ClientContext<A>, ::volo_grpc::Request<{req_enum_name_send}>, Response=::volo_grpc::Response<{resp_enum_name_recv}>, Error = ::volo_grpc::Status> + Sync + Send + 'static, A: ::volo::net::Addr {{
+                pub fn with_callopt<Opt>(self, opt: Opt) -> {oneshot_client_name}<::volo::client::WithOptService<S, Opt>, A> where Opt: ::volo::client::Apply<::volo_grpc::context::ClientContext<A>> {{
                     {oneshot_client_name}(self.0.with_opt(opt))
                 }}
 
                 {client_methods}
             }}
 
-            impl<S: ::volo::client::OneShotService<::volo_grpc::context::ClientContext,::volo_grpc::Request<{req_enum_name_send}>, Response=::volo_grpc::Response<{resp_enum_name_recv}>, Error = ::volo_grpc::Status> + Send + Sync + 'static> {oneshot_client_name}<S> {{
+            impl<S, A> {oneshot_client_name}<S, A> where S: ::volo::client::OneShotService<::volo_grpc::context::ClientContext<A>,::volo_grpc::Request<{req_enum_name_send}>, Response=::volo_grpc::Response<{resp_enum_name_recv}>, Error = ::volo_grpc::Status> + Send + Sync + 'static, A: ::volo::net::Addr {{
                 {oneshot_client_methods}
             }}"#
         );
@@ -624,14 +624,15 @@ impl CodegenBackend for VoloGrpcBackend {
                 }}
             }}
 
-            impl<S> ::volo::service::Service<::volo_grpc::context::ServerContext, ::volo_grpc::Request<{req_enum_name_recv}>> for {server_name}<S>
+            impl<S, A> ::volo::service::Service<::volo_grpc::context::ServerContext<A>, ::volo_grpc::Request<{req_enum_name_recv}>> for {server_name}<S>
             where
                 S: {service_name} + ::core::marker::Send + ::core::marker::Sync + 'static,
+                A: ::volo::net::Addr,
             {{
                 type Response = ::volo_grpc::Response<{resp_enum_name_send}>;
                 type Error = ::volo_grpc::status::Status;
 
-                async fn call<'s, 'cx>(&'s self, cx: &'cx mut ::volo_grpc::context::ServerContext, req: ::volo_grpc::Request<{req_enum_name_recv}>) -> ::std::result::Result<Self::Response, Self::Error> {{
+                async fn call<'s, 'cx>(&'s self, cx: &'cx mut ::volo_grpc::context::ServerContext<A>, req: ::volo_grpc::Request<{req_enum_name_recv}>) -> ::std::result::Result<Self::Response, Self::Error> {{
                     let inner = self.inner.clone();
                     match cx.rpc_info.method().as_str() {{
                         {req_matches}
@@ -643,7 +644,7 @@ impl CodegenBackend for VoloGrpcBackend {
                 }}
             }}
 
-            impl<S: {service_name}> ::volo_grpc::server::NamedService for {server_name}<S> {{
+            impl<S> ::volo_grpc::server::NamedService for {server_name}<S> where S: {service_name} {{
                 const NAME: &'static str = "{name}";
             }}"#
         );

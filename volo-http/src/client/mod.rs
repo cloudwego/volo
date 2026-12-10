@@ -6,6 +6,7 @@ use std::{
     cell::RefCell,
     error::Error,
     future::Future,
+    net::SocketAddr,
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -21,14 +22,19 @@ use motore::{
     service::{BoxService, Service},
 };
 use paste::paste;
+use tokio::io::{AsyncRead, AsyncWrite};
 use volo::{
     client::{MkClient, OneShotService},
     context::Context,
-    loadbalance::MkLbLayer,
-    net::dial::{DefaultMakeTransport, MakeTransport},
+    loadbalance::{MkLbLayer, random::WeightedRandomBalance},
+    net::{
+        Addr,
+        dial::{DefaultMakeTransport, MakeTransport},
+    },
 };
 
 use self::{
+    dns::DnsResolver,
     layer::{
         Timeout,
         header::{Host, UserAgent},
@@ -78,11 +84,21 @@ pub mod prelude {
 }
 
 /// A builder for configuring an HTTP [`Client`].
-pub struct ClientBuilder<IL = Identity, OL = Identity, C = DefaultMkClient, LB = DefaultLb> {
+///
+/// `MkT` is the transport the client dials with. Its address type is the address type of the
+/// client's contexts, targets and discovery; it defaults to the built-in TCP transport, whose
+/// addresses are [`SocketAddr`]s, and [`make_transport`](Self::make_transport) replaces it.
+pub struct ClientBuilder<
+    IL = Identity,
+    OL = Identity,
+    C = DefaultMkClient,
+    LB = DefaultLb,
+    MkT: MakeTransport = DefaultMakeTransport,
+> {
     http_config: ClientConfig,
     client_config: ClientTransportConfig,
     pool_config: pool::Config,
-    connector: DefaultMakeTransport,
+    connector: MkT,
     timeout: Option<Duration>,
     user_agent: Option<HeaderValue>,
     host_mode: Host,
@@ -125,12 +141,15 @@ impl Default for ClientBuilder<Identity, Identity, DefaultMkClient, DefaultLb> {
     }
 }
 
-impl<IL, OL, C, LB, DISC> ClientBuilder<IL, OL, C, LbConfig<LB, DISC>> {
+impl<IL, OL, C, LB, DISC, MkT> ClientBuilder<IL, OL, C, LbConfig<LB, DISC>, MkT>
+where
+    MkT: MakeTransport,
+{
     /// Set load balancer for the client.
     pub fn load_balance<NLB>(
         self,
         load_balance: NLB,
-    ) -> ClientBuilder<IL, OL, C, LbConfig<NLB, DISC>> {
+    ) -> ClientBuilder<IL, OL, C, LbConfig<NLB, DISC>, MkT> {
         ClientBuilder {
             http_config: self.http_config,
             client_config: self.client_config,
@@ -151,7 +170,10 @@ impl<IL, OL, C, LB, DISC> ClientBuilder<IL, OL, C, LbConfig<LB, DISC>> {
     }
 
     /// Set service discover for the client.
-    pub fn discover<NDISC>(self, discover: NDISC) -> ClientBuilder<IL, OL, C, LbConfig<LB, NDISC>> {
+    pub fn discover<NDISC>(
+        self,
+        discover: NDISC,
+    ) -> ClientBuilder<IL, OL, C, LbConfig<LB, NDISC>, MkT> {
         ClientBuilder {
             http_config: self.http_config,
             client_config: self.client_config,
@@ -172,10 +194,55 @@ impl<IL, OL, C, LB, DISC> ClientBuilder<IL, OL, C, LbConfig<LB, DISC>> {
     }
 }
 
-impl<IL, OL, C, LB> ClientBuilder<IL, OL, C, LB> {
+impl<IL, OL, C, MkT> ClientBuilder<IL, OL, C, DefaultLb<MkT::Address>, MkT>
+where
+    MkT: MakeTransport,
+{
+    /// Set the transport the client dials with, and with it the client's address type.
+    ///
+    /// Call it before [`load_balance`](Self::load_balance) and [`discover`](Self::discover): the
+    /// default load-balance configuration (DNS resolution of the host name, weighted random
+    /// selection) is re-typed for the new transport's address type, a configuration set by hand
+    /// is not. DNS resolution fits an address type a resolved socket address converts into, such
+    /// as `Either<Other, SocketAddr>`; a client over another address type needs a load-balance
+    /// configuration of its own: with its targets given as [`Target::Address`] and no discovery,
+    /// [`mk_load_balance`](Self::mk_load_balance)`(LbConfig::new(WeightedRandomBalance::new(),
+    /// DummyDiscover::new()))` with this module's [`LbConfig`] and volo's
+    /// [`DummyDiscover`](volo::discovery::DummyDiscover).
+    pub fn make_transport<NewMkT>(
+        self,
+        make_transport: NewMkT,
+    ) -> ClientBuilder<IL, OL, C, DefaultLb<NewMkT::Address>, NewMkT>
+    where
+        NewMkT: MakeTransport,
+    {
+        ClientBuilder {
+            http_config: self.http_config,
+            client_config: self.client_config,
+            pool_config: self.pool_config,
+            connector: make_transport,
+            timeout: self.timeout,
+            user_agent: self.user_agent,
+            host_mode: self.host_mode,
+            headers: self.headers,
+            inner_layer: self.inner_layer,
+            outer_layer: self.outer_layer,
+            mk_client: self.mk_client,
+            mk_lb: LbConfig::new(WeightedRandomBalance::new(), DnsResolver::default()),
+            status: self.status,
+            #[cfg(feature = "__tls")]
+            tls_config: self.tls_config,
+        }
+    }
+}
+
+impl<IL, OL, C, LB, MkT> ClientBuilder<IL, OL, C, LB, MkT>
+where
+    MkT: MakeTransport,
+{
     /// This is unstable now and may be changed in the future.
     #[doc(hidden)]
-    pub fn client_maker<C2>(self, new_mk_client: C2) -> ClientBuilder<IL, OL, C2, LB> {
+    pub fn client_maker<C2>(self, new_mk_client: C2) -> ClientBuilder<IL, OL, C2, LB, MkT> {
         ClientBuilder {
             http_config: self.http_config,
             client_config: self.client_config,
@@ -207,8 +274,12 @@ impl<IL, OL, C, LB> ClientBuilder<IL, OL, C, LB> {
     ///
     /// After we call `.layer_inner(baz)`, we will get: foo -> bar -> baz.
     ///
-    /// The overall order for layers is: outer -> LoadBalance -> \[inner\] -> transport.
-    pub fn layer_inner<Inner>(self, layer: Inner) -> ClientBuilder<Stack<Inner, IL>, OL, C, LB> {
+    /// The overall order for layers is: default layers (`Timeout`, `Host`, `UserAgent`, added by
+    /// `build`) -> outer -> LoadBalance -> \[inner\] -> transport.
+    pub fn layer_inner<Inner>(
+        self,
+        layer: Inner,
+    ) -> ClientBuilder<Stack<Inner, IL>, OL, C, LB, MkT> {
         ClientBuilder {
             http_config: self.http_config,
             client_config: self.client_config,
@@ -240,11 +311,12 @@ impl<IL, OL, C, LB> ClientBuilder<IL, OL, C, LB> {
     ///
     /// After we call `.layer_inner_front(baz)`, we will get: baz -> foo -> bar.
     ///
-    /// The overall order for layers is: outer -> LoadBalance -> \[inner\] -> transport.
+    /// The overall order for layers is: default layers (`Timeout`, `Host`, `UserAgent`, added by
+    /// `build`) -> outer -> LoadBalance -> \[inner\] -> transport.
     pub fn layer_inner_front<Inner>(
         self,
         layer: Inner,
-    ) -> ClientBuilder<Stack<IL, Inner>, OL, C, LB> {
+    ) -> ClientBuilder<Stack<IL, Inner>, OL, C, LB, MkT> {
         ClientBuilder {
             http_config: self.http_config,
             client_config: self.client_config,
@@ -276,8 +348,12 @@ impl<IL, OL, C, LB> ClientBuilder<IL, OL, C, LB> {
     ///
     /// After we call `.layer_outer(baz)`, we will get: foo -> bar -> baz.
     ///
-    /// The overall order for layers is: \[outer\] -> Timeout -> LoadBalance -> inner -> transport.
-    pub fn layer_outer<Outer>(self, layer: Outer) -> ClientBuilder<IL, Stack<Outer, OL>, C, LB> {
+    /// The overall order for layers is: default layers (`Timeout`, `Host`, `UserAgent`, added by
+    /// `build`) -> \[outer\] -> LoadBalance -> inner -> transport.
+    pub fn layer_outer<Outer>(
+        self,
+        layer: Outer,
+    ) -> ClientBuilder<IL, Stack<Outer, OL>, C, LB, MkT> {
         ClientBuilder {
             http_config: self.http_config,
             client_config: self.client_config,
@@ -309,11 +385,12 @@ impl<IL, OL, C, LB> ClientBuilder<IL, OL, C, LB> {
     ///
     /// After we call `.layer_outer_front(baz)`, we will get: baz -> foo -> bar.
     ///
-    /// The overall order for layers is: \[outer\] -> LoadBalance -> inner -> transport.
+    /// The overall order for layers is: default layers (`Timeout`, `Host`, `UserAgent`, added by
+    /// `build`) -> \[outer\] -> LoadBalance -> inner -> transport.
     pub fn layer_outer_front<Outer>(
         self,
         layer: Outer,
-    ) -> ClientBuilder<IL, Stack<OL, Outer>, C, LB> {
+    ) -> ClientBuilder<IL, Stack<OL, Outer>, C, LB, MkT> {
         ClientBuilder {
             http_config: self.http_config,
             client_config: self.client_config,
@@ -341,7 +418,7 @@ impl<IL, OL, C, LB> ClientBuilder<IL, OL, C, LB> {
     pub fn follow_redirects(
         self,
         max_redirects: usize,
-    ) -> ClientBuilder<IL, Stack<OL, layer::FollowRedirect>, C, LB> {
+    ) -> ClientBuilder<IL, Stack<OL, layer::FollowRedirect>, C, LB, MkT> {
         self.layer_outer_front(layer::FollowRedirect::new(max_redirects))
     }
 
@@ -349,20 +426,22 @@ impl<IL, OL, C, LB> ClientBuilder<IL, OL, C, LB> {
     ///
     /// The predicate is checked before the initial request and before every follow-up redirect hop.
     /// Requests rejected by the initial predicate bypass redirect handling without cloning their
-    /// request head for possible replay.
+    /// request head for possible replay. It sees the request's [`Target`] over the client's
+    /// address type, so call [`make_transport`](Self::make_transport) first.
     pub fn follow_redirects_when<P>(
         self,
         max_redirects: usize,
         predicate: P,
-    ) -> ClientBuilder<IL, Stack<OL, layer::FollowRedirect<P>>, C, LB>
+    ) -> ClientBuilder<IL, Stack<OL, layer::FollowRedirect<P>>, C, LB, MkT>
     where
-        P: layer::RedirectPredicate,
+        P: layer::RedirectPredicate<MkT::Address>,
+        MkT: MakeTransport,
     {
         self.layer_outer_front(layer::FollowRedirect::new(max_redirects).when(predicate))
     }
 
     /// Set a new load balance for the client.
-    pub fn mk_load_balance<NLB>(self, mk_load_balance: NLB) -> ClientBuilder<IL, OL, C, NLB> {
+    pub fn mk_load_balance<NLB>(self, mk_load_balance: NLB) -> ClientBuilder<IL, OL, C, NLB, MkT> {
         ClientBuilder {
             http_config: self.http_config,
             client_config: self.client_config,
@@ -424,7 +503,7 @@ impl<IL, OL, C, LB> ClientBuilder<IL, OL, C, LB> {
     /// Set whether HTTP/1 connections will write header names as title case at
     /// the socket level.
     ///
-    /// Default is false.
+    /// Default is true.
     #[deprecated(
         since = "0.4.0",
         note = "`set_title_case_headers` has been removed into `http1_config`"
@@ -510,7 +589,7 @@ impl<IL, OL, C, LB> ClientBuilder<IL, OL, C, LB> {
         self
     }
 
-    /// Set the maximum idle time for a connection.
+    /// Set the connect timeout of the transport.
     pub fn set_connect_timeout(&mut self, timeout: Duration) -> &mut Self {
         self.connector.set_connect_timeout(Some(timeout));
         self
@@ -536,8 +615,7 @@ impl<IL, OL, C, LB> ClientBuilder<IL, OL, C, LB> {
 
     /// Set default `User-Agent` in request header.
     ///
-    /// If there is `User-Agent` given, a default `User-Agent` will be generated by crate name and
-    /// version.
+    /// If no `User-Agent` is given, a default one is generated from the crate name and version.
     pub fn user_agent<V>(&mut self, val: V) -> &mut Self
     where
         V: TryInto<HeaderValue>,
@@ -586,26 +664,27 @@ impl<IL, OL, C, LB> ClientBuilder<IL, OL, C, LB> {
     /// - LoadBalance ([`LbConfig`] with [`DnsResolver`] by default)
     /// - Inner layers
     ///   - Other inner layers
-    /// - Transport through network or unix domain socket.
+    /// - Transport: the client's [`MakeTransport`], TCP by default.
     ///
     /// [`DnsResolver`]: crate::client::dns::DnsResolver
     pub fn build<InnerReqBody, OuterReqBody, RespBody>(mut self) -> Result<C::Target>
     where
-        IL: Layer<ClientTransport<InnerReqBody>>,
+        IL: Layer<ClientTransport<InnerReqBody, MkT>>,
         IL::Service: Send + Sync + 'static,
-        LB: MkLbLayer,
+        LB: MkLbLayer<MkT::Address>,
         LB::Layer: Layer<IL::Service>,
         <LB::Layer as Layer<IL::Service>>::Service: Send + Sync,
+        MkT::Conn: AsyncRead + AsyncWrite + Unpin,
         OL: Layer<<LB::Layer as Layer<IL::Service>>::Service>,
         OL::Service: Service<
-                ClientContext,
+                ClientContext<MkT::Address>,
                 Request<OuterReqBody>,
                 Response = Response<RespBody>,
                 Error = ClientError,
             > + Send
             + Sync
             + 'static,
-        C: MkClient<Client<OuterReqBody, RespBody>>,
+        C: MkClient<Client<OuterReqBody, RespBody, MkT::Address>>,
         InnerReqBody: Send,
         OuterReqBody: Send + 'static,
         RespBody: Send,
@@ -632,21 +711,22 @@ impl<IL, OL, C, LB> ClientBuilder<IL, OL, C, LB> {
         self,
     ) -> Result<C::Target>
     where
-        IL: Layer<ClientTransport<InnerReqBody>>,
+        IL: Layer<ClientTransport<InnerReqBody, MkT>>,
         IL::Service: Send + Sync + 'static,
-        LB: MkLbLayer,
+        LB: MkLbLayer<MkT::Address>,
         LB::Layer: Layer<IL::Service>,
         <LB::Layer as Layer<IL::Service>>::Service: Send + Sync,
+        MkT::Conn: AsyncRead + AsyncWrite + Unpin,
         OL: Layer<<LB::Layer as Layer<IL::Service>>::Service>,
         OL::Service: Service<
-                ClientContext,
+                ClientContext<MkT::Address>,
                 Request<OuterReqBody>,
                 Response = Response<RespBody>,
                 Error = ClientError,
             > + Send
             + Sync
             + 'static,
-        C: MkClient<Client<OuterReqBody, RespBody>>,
+        C: MkClient<Client<OuterReqBody, RespBody, MkT::Address>>,
         InnerReqBody: Send,
         OuterReqBody: Send + 'static,
         RespBody: Send,
@@ -657,6 +737,7 @@ impl<IL, OL, C, LB> ClientBuilder<IL, OL, C, LB> {
             self.http_config,
             self.client_config,
             self.pool_config,
+            self.connector,
             #[cfg(feature = "__tls")]
             self.tls_config,
         );
@@ -691,8 +772,8 @@ where
     Ok(())
 }
 
-struct ClientInner<ReqBody, RespBody> {
-    service: BoxService<ClientContext, Request<ReqBody>, Response<RespBody>, ClientError>,
+struct ClientInner<ReqBody, RespBody, A: Addr> {
+    service: BoxService<ClientContext<A>, Request<ReqBody>, Response<RespBody>, ClientError>,
     timeout: Option<Duration>,
     headers: HeaderMap,
 }
@@ -717,8 +798,11 @@ struct ClientInner<ReqBody, RespBody> {
 /// println!("{resp:?}");
 /// # })
 /// ```
-pub struct Client<ReqBody = Body, RespBody = Body> {
-    inner: Arc<ClientInner<ReqBody, RespBody>>,
+///
+/// `A` is the address type of the transport the client dials with; it defaults to [`SocketAddr`],
+/// the address of the built-in TCP transport.
+pub struct Client<ReqBody = Body, RespBody = Body, A: Addr = SocketAddr> {
+    inner: Arc<ClientInner<ReqBody, RespBody, A>>,
 }
 
 impl Default for Client {
@@ -727,7 +811,10 @@ impl Default for Client {
     }
 }
 
-impl<ReqBody, RespBody> Clone for Client<ReqBody, RespBody> {
+impl<ReqBody, RespBody, A> Clone for Client<ReqBody, RespBody, A>
+where
+    A: Addr,
+{
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
@@ -739,7 +826,7 @@ macro_rules! method_requests {
     ($method:ident) => {
         paste! {
             #[doc = concat!("Create a request with `", stringify!([<$method:upper>]) ,"` method and the given `uri`.")]
-            pub fn [<$method:lower>]<U>(&self, uri: U) -> RequestBuilder<Self>
+            pub fn [<$method:lower>]<U>(&self, uri: U) -> RequestBuilder<Self, Body, A>
             where
                 U: TryInto<Uri>,
                 U::Error: Into<BoxError>,
@@ -757,14 +844,17 @@ impl Client {
     }
 }
 
-impl<ReqBody, RespBody> Client<ReqBody, RespBody> {
+impl<ReqBody, RespBody, A> Client<ReqBody, RespBody, A>
+where
+    A: Addr,
+{
     /// Create a builder for building a request.
-    pub fn request_builder(&self) -> RequestBuilder<Self> {
+    pub fn request_builder(&self) -> RequestBuilder<Self, Body, A> {
         RequestBuilder::new(self.clone())
     }
 
     /// Create a builder for building a request with the specified method and URI.
-    pub fn request<U>(&self, method: Method, uri: U) -> RequestBuilder<Self>
+    pub fn request<U>(&self, method: Method, uri: U) -> RequestBuilder<Self, Body, A>
     where
         U: TryInto<Uri>,
         U::Error: Into<BoxError>,
@@ -783,17 +873,18 @@ impl<ReqBody, RespBody> Client<ReqBody, RespBody> {
     method_requests!(patch);
 }
 
-impl<ReqBody, RespBody> OneShotService<ClientContext, Request<ReqBody>>
-    for Client<ReqBody, RespBody>
+impl<ReqBody, RespBody, A> OneShotService<ClientContext<A>, Request<ReqBody>>
+    for Client<ReqBody, RespBody, A>
 where
     ReqBody: Send,
+    A: Addr,
 {
     type Response = Response<RespBody>;
     type Error = ClientError;
 
     async fn call(
         self,
-        cx: &mut ClientContext,
+        cx: &mut ClientContext<A>,
         mut req: Request<ReqBody>,
     ) -> Result<Self::Response, Self::Error> {
         #[cfg(feature = "__tls")]
@@ -824,16 +915,18 @@ where
     }
 }
 
-impl<ReqBody, RespBody> Service<ClientContext, Request<ReqBody>> for Client<ReqBody, RespBody>
+impl<ReqBody, RespBody, A> Service<ClientContext<A>, Request<ReqBody>>
+    for Client<ReqBody, RespBody, A>
 where
     ReqBody: Send,
+    A: Addr,
 {
     type Response = Response<RespBody>;
     type Error = ClientError;
 
     fn call(
         &self,
-        cx: &mut ClientContext,
+        cx: &mut ClientContext<A>,
         req: Request<ReqBody>,
     ) -> impl Future<Output = Result<Self::Response, Self::Error>> + Send {
         OneShotService::call(self.clone(), cx, req)
@@ -860,4 +953,139 @@ where
     U::Error: Into<BoxError>,
 {
     CLIENT.get(uri).send().await
+}
+
+#[cfg(all(test, feature = "server", feature = "http1"))]
+mod builder_tests {
+    use std::net::SocketAddr;
+
+    use http::{HeaderMap, Method, Uri};
+    use tokio::net::TcpListener;
+    use volo::{
+        discovery::DummyDiscover,
+        loadbalance::random::WeightedRandomBalance,
+        net::{
+            DefaultIncoming, Either,
+            dial::{DefaultMakeTransport, EitherMakeTransport},
+        },
+    };
+
+    use super::{Client, Target, loadbalance::LbConfig};
+    use crate::{
+        body::BodyConversion,
+        server::{
+            Server,
+            route::{Router, get},
+        },
+    };
+
+    async fn hello() -> &'static str {
+        "hello"
+    }
+
+    /// Serves `/hello` on an ephemeral TCP port; the task ends with the test runtime.
+    async fn serve() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            Server::new(Router::new().route("/hello", get(hello)))
+                .run(DefaultIncoming::from(listener))
+                .await
+                .unwrap();
+        });
+        address
+    }
+
+    /// A client over a composed transport reaches a TCP server through a URL, whose socket
+    /// address converts into the composed address type, and through a bare `Target::Address`.
+    #[tokio::test]
+    async fn composed_transport_reaches_a_tcp_server() {
+        let address = serve().await;
+        let client = Client::builder()
+            .make_transport(EitherMakeTransport::new(
+                DefaultMakeTransport::new(),
+                DefaultMakeTransport::new(),
+            ))
+            .build()
+            .unwrap();
+
+        let by_url = client
+            .get(format!("http://{address}/hello"))
+            .send()
+            .await
+            .unwrap()
+            .into_string()
+            .await
+            .unwrap();
+        assert_eq!(by_url, "hello");
+
+        let by_address = client
+            .get("/hello")
+            .address(Target::Address(Either::<SocketAddr, SocketAddr>::Right(
+                address,
+            )))
+            .send()
+            .await
+            .unwrap()
+            .into_string()
+            .await
+            .unwrap();
+        assert_eq!(by_address, "hello");
+    }
+
+    /// The redirect predicate is typed by the client's address type, so a client over a composed
+    /// transport can use `follow_redirects_when`.
+    #[tokio::test]
+    async fn redirect_predicate_over_the_composed_address_type() {
+        type Address = Either<SocketAddr, SocketAddr>;
+
+        let address = serve().await;
+        let client = Client::builder()
+            .make_transport(EitherMakeTransport::new(
+                DefaultMakeTransport::new(),
+                DefaultMakeTransport::new(),
+            ))
+            .follow_redirects_when(
+                1,
+                |_: &Target<Address>, _: &Method, _: &Uri, _: &HeaderMap| true,
+            )
+            .build()
+            .unwrap();
+
+        let body = client
+            .get("/hello")
+            .address(Target::Address(Address::Right(address)))
+            .send()
+            .await
+            .unwrap()
+            .into_string()
+            .await
+            .unwrap();
+        assert_eq!(body, "hello");
+    }
+
+    /// A client that only ever sets addresses needs no discovery: the module's `LbConfig` over
+    /// `DummyDiscover`, as the `make_transport` docs describe.
+    #[tokio::test]
+    async fn fixed_addresses_without_discovery() {
+        let address = serve().await;
+        let client = Client::builder()
+            .mk_load_balance(LbConfig::new(
+                WeightedRandomBalance::<(), SocketAddr>::new(),
+                DummyDiscover::<SocketAddr>::new(),
+            ))
+            .build()
+            .unwrap();
+
+        let body = client
+            .get("/hello")
+            .address(address)
+            .send()
+            .await
+            .unwrap()
+            .into_string()
+            .await
+            .unwrap();
+        assert_eq!(body, "hello");
+    }
 }

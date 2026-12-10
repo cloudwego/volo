@@ -7,13 +7,13 @@
 //!
 //! [`Server`]: crate::server::Server
 
-use std::{collections::HashMap, convert::Infallible};
+use std::{collections::HashMap, convert::Infallible, net::SocketAddr};
 
 use faststr::FastStr;
 use http::status::StatusCode;
 use metainfo::METAINFO;
 use motore::{ServiceExt, layer::Layer, service::Service};
-use volo::context::Context;
+use volo::{context::Context, net::Addr};
 
 use super::{
     Fallback, Route,
@@ -29,30 +29,35 @@ use crate::{
 };
 
 /// The router for routing path to [`Service`]s or handlers.
+///
+/// `A` is the address type of the server's contexts; it defaults to [`SocketAddr`], the address
+/// of the built-in TCP transport, and is fixed by the listener the server runs on.
 #[must_use]
-pub struct Router<B = Body, E = Infallible> {
+pub struct Router<B = Body, E = Infallible, A: Addr = SocketAddr> {
     matcher: Matcher,
     /// Each route with the pattern reported as [`MatchedPath`]: the registered uri, or the prefix
     /// for nested routes.
-    routes: HashMap<RouteId, (Endpoint<B, E>, FastStr)>,
-    fallback: Fallback<B, E>,
+    routes: HashMap<RouteId, (Endpoint<B, E, A>, FastStr)>,
+    fallback: Fallback<B, E, A>,
     is_default_fallback: bool,
 }
 
-impl<B, E> Default for Router<B, E>
+impl<B, E, A> Default for Router<B, E, A>
 where
     B: Send + 'static,
     E: 'static,
+    A: Addr,
 {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<B, E> Router<B, E>
+impl<B, E, A> Router<B, E, A>
 where
     B: Send + 'static,
     E: 'static,
+    A: Addr,
 {
     /// Create a new router.
     pub fn new() -> Self
@@ -165,7 +170,7 @@ where
     ///
     /// For more usage methods, please refer to:
     /// [`matchit`](https://docs.rs/matchit/0.8.0/matchit/).
-    pub fn route<S>(mut self, uri: S, method_router: MethodRouter<B, E>) -> Self
+    pub fn route<S>(mut self, uri: S, method_router: MethodRouter<B, E, A>) -> Self
     where
         S: AsRef<str>,
     {
@@ -225,7 +230,7 @@ where
     ///     .nest("/post", post_router)
     ///     .nest("/user/{uid}/", user_router);
     /// ```
-    pub fn nest<U>(self, uri: U, router: Router<B, E>) -> Self
+    pub fn nest<U>(self, uri: U, router: Router<B, E, A>) -> Self
     where
         U: AsRef<str>,
     {
@@ -239,7 +244,7 @@ where
     pub fn nest_service<U, S>(self, uri: U, service: S) -> Self
     where
         U: AsRef<str>,
-        S: Service<ServerContext, Request<B>, Error = E> + Send + Sync + 'static,
+        S: Service<ServerContext<A>, Request<B>, Error = E> + Send + Sync + 'static,
         S::Response: IntoResponse,
     {
         self.nest_route(
@@ -248,7 +253,7 @@ where
         )
     }
 
-    fn nest_route(mut self, prefix: String, route: Route<B, E>) -> Self {
+    fn nest_route(mut self, prefix: String, route: Route<B, E, A>) -> Self {
         let uri = if prefix.ends_with('/') {
             format!("{prefix}{NEST_CATCH_PARAM}")
         } else {
@@ -295,7 +300,7 @@ where
     /// Default is returning "404 Not Found".
     pub fn fallback<H, T>(mut self, handler: H) -> Self
     where
-        for<'a> H: Handler<T, B, E> + Clone + Send + Sync + 'a,
+        for<'a> H: Handler<T, B, E, A> + Clone + Send + Sync + 'a,
         T: 'static,
         E: 'static,
     {
@@ -310,7 +315,7 @@ where
     /// Default is returning "404 Not Found".
     pub fn fallback_service<S>(mut self, service: S) -> Self
     where
-        for<'a> S: Service<ServerContext, Request<B>, Error = E> + Send + Sync + 'a,
+        for<'a> S: Service<ServerContext<A>, Request<B>, Error = E> + Send + Sync + 'a,
         S::Response: IntoResponse,
     {
         self.fallback = Fallback::from_service(service);
@@ -391,11 +396,11 @@ where
     /// Add a new inner layer to all routes in router.
     ///
     /// The layer's `Service` should be `Send + Sync + 'static`.
-    pub fn layer<L, B2, E2>(self, l: L) -> Router<B2, E2>
+    pub fn layer<L, B2, E2>(self, l: L) -> Router<B2, E2, A>
     where
-        L: Layer<Route<B, E>> + Clone + Send + Sync + 'static,
-        L::Service: Service<ServerContext, Request<B2>, Error = E2> + Send + Sync + 'static,
-        <L::Service as Service<ServerContext, Request<B2>>>::Response: IntoResponse,
+        L: Layer<Route<B, E, A>> + Clone + Send + Sync + 'static,
+        L::Service: Service<ServerContext<A>, Request<B2>, Error = E2> + Send + Sync + 'static,
+        <L::Service as Service<ServerContext<A>, Request<B2>>>::Response: IntoResponse,
         B2: 'static,
     {
         let routes = self
@@ -418,17 +423,18 @@ where
     }
 }
 
-impl<B, E> Service<ServerContext, Request<B>> for Router<B, E>
+impl<B, E, A> Service<ServerContext<A>, Request<B>> for Router<B, E, A>
 where
     B: Send + 'static,
     E: 'static,
+    A: Addr,
 {
     type Response = Response;
     type Error = E;
 
     async fn call(
         &self,
-        cx: &mut ServerContext,
+        cx: &mut ServerContext<A>,
         req: Request<B>,
     ) -> Result<Self::Response, Self::Error> {
         if let Ok(matched) = self.matcher.at(req.uri().clone().path())
@@ -489,7 +495,10 @@ impl MatchedPath {
         self.0
     }
 
-    fn record(cx: &mut ServerContext, pattern: &FastStr) {
+    fn record<A>(cx: &mut ServerContext<A>, pattern: &FastStr)
+    where
+        A: Addr,
+    {
         let extensions = cx.extensions_mut();
         let matched = match extensions.get_mut::<MatchedPath>() {
             // Called from a nested router: the outer router recorded its prefix already.
@@ -521,22 +530,23 @@ impl AsRef<str> for MatchedPath {
 }
 
 #[allow(clippy::large_enum_variant)]
-enum Endpoint<B = Body, E = Infallible> {
-    MethodRouter(MethodRouter<B, E>),
-    Service(Route<B, E>),
+enum Endpoint<B = Body, E = Infallible, A: Addr = SocketAddr> {
+    MethodRouter(MethodRouter<B, E, A>),
+    Service(Route<B, E, A>),
 }
 
-impl<B, E> Service<ServerContext, Request<B>> for Endpoint<B, E>
+impl<B, E, A> Service<ServerContext<A>, Request<B>> for Endpoint<B, E, A>
 where
     B: Send + 'static,
     E: 'static,
+    A: Addr,
 {
     type Response = Response;
     type Error = E;
 
     async fn call(
         &self,
-        cx: &mut ServerContext,
+        cx: &mut ServerContext<A>,
         req: Request<B>,
     ) -> Result<Self::Response, Self::Error> {
         match self {
@@ -546,26 +556,28 @@ where
     }
 }
 
-impl<B, E> Default for Endpoint<B, E>
+impl<B, E, A> Default for Endpoint<B, E, A>
 where
     B: Send + 'static,
     E: 'static,
+    A: Addr,
 {
     fn default() -> Self {
         Self::MethodRouter(Default::default())
     }
 }
 
-impl<B, E> Endpoint<B, E>
+impl<B, E, A> Endpoint<B, E, A>
 where
     B: Send + 'static,
     E: 'static,
+    A: Addr,
 {
-    fn layer<L, B2, E2>(self, l: L) -> Endpoint<B2, E2>
+    fn layer<L, B2, E2>(self, l: L) -> Endpoint<B2, E2, A>
     where
-        L: Layer<Route<B, E>> + Clone + Send + Sync + 'static,
-        L::Service: Service<ServerContext, Request<B2>, Error = E2> + Send + Sync,
-        <L::Service as Service<ServerContext, Request<B2>>>::Response: IntoResponse,
+        L: Layer<Route<B, E, A>> + Clone + Send + Sync + 'static,
+        L::Service: Service<ServerContext<A>, Request<B2>, Error = E2> + Send + Sync,
+        <L::Service as Service<ServerContext<A>, Request<B2>>>::Response: IntoResponse,
         B2: 'static,
     {
         match self {

@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use tokio_stream::StreamExt;
 use volo::{catch_panic, service::service_fn};
 use volo_http::{
-    Address,
     body::{Body, BodyConversion},
     context::ServerContext,
     request::Request,
@@ -331,7 +330,7 @@ fn docs_router() -> Router {
 // ```
 async fn tracing_from_fn(
     uri: Uri,
-    peer: Address,
+    peer: SocketAddr,
     cookie_jar: CookieJar,
     cx: &mut ServerContext,
     req: Request,
@@ -400,7 +399,6 @@ async fn main() {
         .layer(TimeoutLayer::new(Duration::from_secs(5), timeout_handler));
 
     let addr: SocketAddr = "[::]:8080".parse().unwrap();
-    let addr = volo::net::Address::from(addr);
 
     println!("Listening on {addr}");
 
