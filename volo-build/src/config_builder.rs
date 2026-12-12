@@ -1,4 +1,8 @@
-use std::path::{Path, PathBuf};
+use std::{
+    fs::File,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 use anyhow::Ok;
 use pilota_build::BoxClonePlugin;
@@ -8,8 +12,7 @@ use crate::{
     model::{self, Entry},
     util::{
         DEFAULT_CONFIG_FILE, DEFAULT_DIR, ServiceBuilder, collect_no_service_paths,
-        download_repos_to_target, get_service_builders_from_services, open_config_file,
-        read_config_from_file,
+        download_repos_to_target, get_service_builders_from_services, read_config_from_file,
     },
 };
 
@@ -240,10 +243,48 @@ impl ConfigBuilder {
         )))
     }
 
+    fn read_config(&self) -> anyhow::Result<model::SingleConfig> {
+        match File::open(&self.filename) {
+            Result::Ok(mut file) => {
+                // Read-only opens can succeed for directories, including zero-length ones.
+                if file.metadata()?.is_dir() {
+                    return Err(std::io::Error::from(ErrorKind::IsADirectory).into());
+                }
+                Ok(read_config_from_file(&mut file)?)
+            }
+            Err(error) => {
+                let parent = self
+                    .filename
+                    .parent()
+                    .filter(|path| !path.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                // Preserve empty-config behavior without creating files in the source tree.
+                // Invalid paths and dangling symlinks must still report the original error.
+                if error.kind() == ErrorKind::NotFound
+                    // file_name() normalizes trailing separators and `/.`; reject those paths.
+                    && self.filename.file_name().is_some_and(|name| {
+                        self.filename
+                            .as_os_str()
+                            .as_encoded_bytes()
+                            .ends_with(name.as_encoded_bytes())
+                    })
+                    && parent.is_dir()
+                    && matches!(self.filename.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound)
+                {
+                    return Ok(model::SingleConfig::new());
+                }
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Generates code without creating or modifying the input configuration file.
+    ///
+    /// A missing configuration is treated as empty if its parent directory exists.
+    /// Other I/O errors, including dangling symbolic links, are returned to the caller.
     pub fn write(self) -> anyhow::Result<()> {
         println!("cargo:rerun-if-changed={}", self.filename.display());
-        let mut f = open_config_file(self.filename.clone())?;
-        let config = read_config_from_file(&mut f)?;
+        let config = self.read_config()?;
         let out_dir = self.get_out_dir()?;
         let idl_dir = out_dir.join("idl");
         config
@@ -296,6 +337,42 @@ impl ConfigBuilder {
 impl Default for ConfigBuilder {
     fn default() -> Self {
         ConfigBuilder::new(PathBuf::from(DEFAULT_CONFIG_FILE))
+    }
+}
+
+pub struct InitBuilder {
+    entry: Entry,
+}
+
+impl InitBuilder {
+    pub fn new(entry: Entry) -> Self {
+        InitBuilder { entry }
+    }
+
+    pub fn init(self) -> anyhow::Result<(String, String)> {
+        let mut builder = match self.entry.protocol {
+            model::IdlProtocol::Thrift => InnerBuilder::thrift(),
+            model::IdlProtocol::Protobuf => InnerBuilder::protobuf(),
+        }
+        .filename(self.entry.filename);
+
+        // download repos and get the repo paths
+        let temp_target_dir = tempfile::TempDir::new()?;
+        let repo_dir_map = download_repos_to_target(&self.entry.repos, temp_target_dir.as_ref())?;
+
+        // collect per-IDL no_service flags from `codegen_option.config.no_service`
+        let no_service_paths = collect_no_service_paths(&self.entry.services, &repo_dir_map);
+
+        // get idl builders from services
+        let idl_builders = get_service_builders_from_services(&self.entry.services, &repo_dir_map);
+
+        // add services to the builder
+        builder = builder.add_services(idl_builders);
+        if !no_service_paths.is_empty() {
+            builder = builder.touch_files(no_service_paths);
+        }
+
+        builder.init_service()
     }
 }
 
@@ -366,40 +443,201 @@ mod tests {
 
         assert_eq!(out_dir, explicit);
     }
-}
 
-pub struct InitBuilder {
-    entry: Entry,
-}
+    #[test]
+    fn write_reads_read_only_config() {
+        let dir = tempdir().unwrap();
+        let idl_path = dir.path().join("input.thrift");
+        let config_path = dir.path().join("volo.yml");
+        let out_dir = dir.path().join("out");
+        write_thrift(&idl_path, "readonly_config", "GeneratedFromReadonly");
+        let config = format!(
+            "entries:\n  sample:\n    filename: generated.rs\n    protocol: thrift\n    \
+             touch_all: true\n    services:\n      - idl:\n          source: local\n          \
+             path: {}\n",
+            idl_path.display(),
+        );
+        fs::write(&config_path, &config).unwrap();
+        let original_permissions = fs::metadata(&config_path).unwrap().permissions();
+        let mut permissions = original_permissions.clone();
+        permissions.set_readonly(true);
+        fs::set_permissions(&config_path, permissions).unwrap();
 
-impl InitBuilder {
-    pub fn new(entry: Entry) -> Self {
-        InitBuilder { entry }
+        let result = ConfigBuilder::new(config_path.clone())
+            .out_dir(&out_dir)
+            .write();
+        let remained_readonly = fs::metadata(&config_path).unwrap().permissions().readonly();
+        fs::set_permissions(&config_path, original_permissions).unwrap();
+
+        result.unwrap();
+        assert!(remained_readonly);
+        assert_eq!(fs::read_to_string(&config_path).unwrap(), config);
+        let generated = fs::read_to_string(out_dir.join("generated.rs")).unwrap();
+        assert!(generated.contains("GeneratedFromReadonly"));
     }
 
-    pub fn init(self) -> anyhow::Result<(String, String)> {
-        let mut builder = match self.entry.protocol {
-            model::IdlProtocol::Thrift => InnerBuilder::thrift(),
-            model::IdlProtocol::Protobuf => InnerBuilder::protobuf(),
+    #[test]
+    fn write_missing_config_does_not_create_file() {
+        let dir = tempdir().unwrap();
+        let config_path = dir.path().join("volo.yml");
+
+        ConfigBuilder::new(config_path.clone())
+            .out_dir(dir.path().join("out"))
+            .write()
+            .unwrap();
+
+        assert!(!config_path.exists());
+    }
+
+    #[test]
+    fn write_accepts_empty_config() {
+        let dir = tempdir().unwrap();
+        let config_path = dir.path().join("volo.yml");
+        fs::write(&config_path, "").unwrap();
+
+        ConfigBuilder::new(config_path.clone())
+            .out_dir(dir.path().join("out"))
+            .write()
+            .unwrap();
+
+        assert_eq!(fs::read(&config_path).unwrap(), b"");
+    }
+
+    #[test]
+    fn write_rejects_missing_parent_and_empty_path() {
+        let dir = tempdir().unwrap();
+        for config_path in [dir.path().join("missing/volo.yml"), PathBuf::new()] {
+            let error = ConfigBuilder::new(config_path)
+                .out_dir(dir.path().join("out"))
+                .write()
+                .unwrap_err();
+
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::NotFound,
+            );
         }
-        .filename(self.entry.filename);
+        assert!(!dir.path().join("missing").exists());
+    }
 
-        // download repos and get the repo paths
-        let temp_target_dir = tempfile::TempDir::new()?;
-        let repo_dir_map = download_repos_to_target(&self.entry.repos, temp_target_dir.as_ref())?;
+    #[test]
+    fn write_rejects_invalid_yaml() {
+        let dir = tempdir().unwrap();
+        let config_path = dir.path().join("volo.yml");
+        fs::write(&config_path, "entries: [").unwrap();
 
-        // collect per-IDL no_service flags from `codegen_option.config.no_service`
-        let no_service_paths = collect_no_service_paths(&self.entry.services, &repo_dir_map);
+        let error = ConfigBuilder::new(config_path.clone())
+            .out_dir(dir.path().join("out"))
+            .write()
+            .unwrap_err();
 
-        // get idl builders from services
-        let idl_builders = get_service_builders_from_services(&self.entry.services, &repo_dir_map);
+        assert!(error.downcast_ref::<serde_yaml::Error>().is_some());
+        assert_eq!(fs::read_to_string(config_path).unwrap(), "entries: [");
+    }
 
-        // add services to the builder
-        builder = builder.add_services(idl_builders);
-        if !no_service_paths.is_empty() {
-            builder = builder.touch_files(no_service_paths);
+    #[test]
+    fn write_rejects_directory_paths() {
+        let dir = tempdir().unwrap();
+        for config_path in [
+            dir.path().to_path_buf(),
+            dir.path().join("missing/"),
+            dir.path().join("missing/."),
+        ] {
+            assert!(
+                ConfigBuilder::new(config_path)
+                    .out_dir(dir.path().join("out"))
+                    .write()
+                    .is_err()
+            );
         }
+        assert!(!dir.path().join("missing").exists());
+    }
 
-        builder.init_service()
+    #[cfg(unix)]
+    #[test]
+    fn write_returns_io_error_for_directory_and_symlink() {
+        let dir = tempdir().unwrap();
+        let link_path = dir.path().join("directory-link");
+        std::os::unix::fs::symlink(dir.path(), &link_path).unwrap();
+
+        for config_path in [dir.path().to_path_buf(), link_path] {
+            let error = ConfigBuilder::new(config_path)
+                .out_dir(dir.path().join("out"))
+                .write()
+                .unwrap_err();
+
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::IsADirectory,
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_missing_config_in_read_only_directory_does_not_create_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let source_dir = dir.path().join("source");
+        fs::create_dir(&source_dir).unwrap();
+        let original_permissions = fs::metadata(&source_dir).unwrap().permissions();
+        fs::set_permissions(&source_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let result = ConfigBuilder::new(source_dir.join("volo.yml"))
+            .out_dir(dir.path().join("out"))
+            .write();
+        let source_permissions = fs::metadata(&source_dir).unwrap().permissions();
+        fs::set_permissions(&source_dir, original_permissions).unwrap();
+
+        result.unwrap();
+        assert_eq!(source_permissions.mode() & 0o777, 0o555);
+        assert_eq!(fs::read_dir(&source_dir).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_reads_symlink_to_read_only_config() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let config_path = dir.path().join("volo.yml");
+        let link_path = dir.path().join("config-link");
+        let config = "entries: {}\n";
+        fs::write(&config_path, config).unwrap();
+        std::os::unix::fs::symlink(&config_path, &link_path).unwrap();
+        let original_permissions = fs::metadata(&config_path).unwrap().permissions();
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let result = ConfigBuilder::new(link_path.clone())
+            .out_dir(dir.path().join("out"))
+            .write();
+        let config_permissions = fs::metadata(&config_path).unwrap().permissions();
+        fs::set_permissions(&config_path, original_permissions).unwrap();
+
+        result.unwrap();
+        assert_eq!(config_permissions.mode() & 0o777, 0o444);
+        assert_eq!(fs::read_to_string(&config_path).unwrap(), config);
+        assert_eq!(fs::read_link(&link_path).unwrap(), config_path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_does_not_create_target_of_dangling_symlink() {
+        let dir = tempdir().unwrap();
+        let config_path = dir.path().join("volo.yml");
+        let target_path = dir.path().join("missing.yml");
+        std::os::unix::fs::symlink(&target_path, &config_path).unwrap();
+
+        let error = ConfigBuilder::new(config_path)
+            .out_dir(dir.path().join("out"))
+            .write()
+            .unwrap_err();
+
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotFound,
+        );
+        assert!(!target_path.exists());
     }
 }
