@@ -35,12 +35,11 @@ where
     }
 
     fn call(&mut self, mut req: hyper::Request<Incoming>) -> Self::Future {
-        if !req.headers().contains_key(HEADER_TRANS_REMOTE_ADDR) {
-            if let Some(addr) = &self.peer_addr {
-                if let Ok(addr) = addr.to_string().parse() {
-                    req.headers_mut().insert(HEADER_TRANS_REMOTE_ADDR, addr);
-                }
-            }
+        if !req.headers().contains_key(HEADER_TRANS_REMOTE_ADDR)
+            && let Some(addr) = &self.peer_addr
+            && let Ok(addr) = addr.to_string().parse()
+        {
+            req.headers_mut().insert(HEADER_TRANS_REMOTE_ADDR, addr);
         }
 
         self.inner.call(req.map(boxed))

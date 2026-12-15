@@ -13,7 +13,7 @@ use faststr::FastStr;
 use hickory_resolver::{
     Resolver, TokioResolver,
     config::{LookupIpStrategy, ResolverConfig, ResolverOpts},
-    name_server::TokioConnectionProvider,
+    net::{NetError, runtime::TokioRuntimeProvider},
 };
 use volo::{
     context::Endpoint,
@@ -52,11 +52,52 @@ impl DnsResolver {
     /// Build a new `DnsResolver` through `ResolverConfig` and `ResolverOpts`.
     ///
     /// For using system config, you can create a new instance by `DnsResolver::default()`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the resolver cannot be initialized, for example if an enabled Hickory TLS
+    /// certificate verifier fails to initialize. Use [`Self::try_new`] to handle the error.
     pub fn new(config: ResolverConfig, options: ResolverOpts) -> Self {
-        let mut builder = Resolver::builder_with_config(config, TokioConnectionProvider::default());
-        builder.options_mut().clone_from(&options);
-        let resolver = builder.build();
-        Self { resolver }
+        Self::try_new(config, options)
+            .expect("[Volo-HTTP] DnsResolver: failed to build DNS resolver")
+    }
+
+    /// Build a resolver with explicit configuration, returning initialization errors to the caller.
+    ///
+    /// An empty nameserver list can resolve IP literals and hosts-file entries, but cannot query
+    /// DNS. Use [`Self::try_default`] to load the system nameservers.
+    pub fn try_new(config: ResolverConfig, options: ResolverOpts) -> Result<Self, NetError> {
+        let resolver = Resolver::builder_with_config(config, TokioRuntimeProvider::default())
+            .with_options(options)
+            .build()?;
+        Ok(Self { resolver })
+    }
+
+    /// Build a resolver from the system configuration.
+    ///
+    /// Returns an error if the configuration cannot be read, contains no nameservers, or the
+    /// resolver cannot be initialized.
+    pub fn try_default() -> Result<Self, NetError> {
+        let (config, options) = hickory_resolver::system_conf::read_system_conf()?;
+        Self::from_system_config(config, options)
+    }
+
+    fn from_system_config(
+        config: ResolverConfig,
+        mut options: ResolverOpts,
+    ) -> Result<Self, NetError> {
+        let name_server = config
+            .name_servers()
+            .first()
+            .ok_or("[Volo-HTTP] DnsResolver: no nameserver found")?;
+        // Preserve Volo's address preference rather than Hickory 0.26's parallel IPv6-first
+        // default. An IPv6 nameserver indicates that IPv6 addresses should be tried first.
+        options.ip_strategy = if name_server.ip.is_ipv6() {
+            LookupIpStrategy::Ipv6thenIpv4
+        } else {
+            LookupIpStrategy::Ipv4thenIpv6
+        };
+        Self::try_new(config, options)
     }
 
     /// Resolve a host to an IP address.
@@ -68,28 +109,15 @@ impl DnsResolver {
 }
 
 impl Default for DnsResolver {
+    /// Build a resolver from the system configuration.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`Self::try_default`] returns an error. Use that method to handle initialization
+    /// failures without panicking.
     fn default() -> Self {
-        let (conf, mut opts) = hickory_resolver::system_conf::read_system_conf()
-            .expect("[Volo-HTTP] DnsResolver: failed to parse dns config");
-        if conf
-            .name_servers()
-            .first()
-            .expect("[Volo-HTTP] DnsResolver: no nameserver found")
-            .socket_addr
-            .is_ipv6()
-        {
-            // The default `LookupIpStrategy` is always `Ipv4thenIpv6`, it may not work in an IPv6
-            // only environment.
-            //
-            // Here we trust the system configuration and check its first name server.
-            //
-            // If the first nameserver is an IPv4 address, we keep the default configuration.
-            //
-            // If the first nameserver is an IPv6 address, we need to update the policy to prefer
-            // IPv6 addresses.
-            opts.ip_strategy = LookupIpStrategy::Ipv6thenIpv4;
-        }
-        Self::new(conf, opts)
+        Self::try_default()
+            .expect("[Volo-HTTP] DnsResolver: failed to build DNS resolver from system config")
     }
 }
 
@@ -162,7 +190,63 @@ impl Discover for DnsResolver {
 mod dns_tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+    use hickory_resolver::config::{
+        LookupIpStrategy, NameServerConfig, ResolverConfig, ResolverOpts,
+    };
+
     use crate::client::dns::DnsResolver;
+
+    #[test]
+    fn system_config_preserves_address_preference() {
+        for (ip, expected) in [
+            (
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                LookupIpStrategy::Ipv4thenIpv6,
+            ),
+            (
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+                LookupIpStrategy::Ipv6thenIpv4,
+            ),
+        ] {
+            let config = ResolverConfig::from_name_servers(vec![NameServerConfig::udp_and_tcp(ip)]);
+            let resolver =
+                DnsResolver::from_system_config(config, ResolverOpts::default()).unwrap();
+            assert_eq!(resolver.resolver.options().ip_strategy, expected);
+        }
+    }
+
+    #[test]
+    fn empty_system_config_returns_error() {
+        let error = DnsResolver::from_system_config(
+            ResolverConfig::from_name_servers(Vec::new()),
+            ResolverOpts::default(),
+        )
+        .err()
+        .expect("system configuration must contain a nameserver");
+        assert!(error.to_string().contains("no nameserver found"));
+    }
+
+    #[tokio::test]
+    async fn custom_config_preserves_options_and_resolves_literals() {
+        let mut options = ResolverOpts::default();
+        options.ip_strategy = LookupIpStrategy::Ipv4Only;
+        options.edns0 = false;
+        let resolver =
+            DnsResolver::try_new(ResolverConfig::from_name_servers(Vec::new()), options).unwrap();
+        assert_eq!(
+            resolver.resolver.options().ip_strategy,
+            LookupIpStrategy::Ipv4Only
+        );
+        assert!(!resolver.resolver.options().edns0);
+        assert_eq!(
+            resolver.resolve("127.0.0.1").await,
+            Some(Ipv4Addr::LOCALHOST.into())
+        );
+        assert_eq!(
+            resolver.resolve("::1").await,
+            Some(Ipv6Addr::LOCALHOST.into())
+        );
+    }
 
     #[tokio::test]
     async fn static_resolve() {
