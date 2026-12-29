@@ -63,7 +63,7 @@ pub async fn serve<Svc, Req, Resp, E, D, SP>(
                         );
                         break;
                     },
-                    out = decoder.decode(&mut cx) => out
+                    out = decoder.decode(&mut *cx) => out
                 };
                 debug!(
                     "[VOLO] received message: {:?}, cx: {:?}, peer_addr: {:?}",
@@ -82,7 +82,7 @@ pub async fn serve<Svc, Req, Resp, E, D, SP>(
                     match msg {
                         Ok(Some(ThriftMessage { data: Ok(req), .. })) => {
                             cx.stats.record_process_start_at();
-                            let resp = service.call(&mut cx, req).await.map_err(Into::into);
+                            let resp = service.call(&mut *cx, req).await.map_err(Into::into);
                             cx.stats.record_process_end_at();
 
                             if exit_mark.load(Ordering::Relaxed) {
@@ -103,7 +103,7 @@ pub async fn serve<Svc, Req, Resp, E, D, SP>(
                                 );
                                 let encode_span = span_provider.on_encode(&cx);
                                 if let Err(e) = async {
-                                    let result = encoder.encode(&mut cx, msg).await;
+                                    let result = encoder.encode(&mut *cx, msg).await;
                                     span_provider.leave_encode(&cx);
                                     result
                                 }
@@ -153,7 +153,7 @@ pub async fn serve<Svc, Req, Resp, E, D, SP>(
                                         thrift_exception_to_application_exception(e),
                                     ),
                                 );
-                                if let Err(e) = encoder.encode(&mut cx, msg).await {
+                                if let Err(e) = encoder.encode(&mut *cx, msg).await {
                                     if should_log(&e) {
                                         error!(
                                             "[VOLO] server send error error: {:?}, cx: {:?}, \
