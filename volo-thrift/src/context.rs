@@ -264,7 +264,10 @@ thread_local! {
 }
 
 thread_local! {
-    pub(crate) static SERVER_CONTEXT_CACHE: std::cell::RefCell<Vec<ServerContext>> = std::cell::RefCell::new(Vec::with_capacity(128));
+    // `ServerContext` is large, and it is moved in and out of the cache for every request. Boxing it
+    // keeps those moves cheap, and the allocation is reused together with the context.
+    #[allow(clippy::vec_box)]
+    pub(crate) static SERVER_CONTEXT_CACHE: std::cell::RefCell<Vec<Box<ServerContext>>> = std::cell::RefCell::new(Vec::with_capacity(128));
 }
 
 #[derive(Debug)]
