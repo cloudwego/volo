@@ -260,7 +260,8 @@ impl<D: ZeroCopyDecoder, R: AsyncRead + AsyncExt + Unpin + Send + Sync + 'static
             return Ok(None);
         }
 
-        let start = std::time::Instant::now();
+        // the clock is only read for the trace log below
+        let start = tracing::enabled!(tracing::Level::TRACE).then(std::time::Instant::now);
         cx.stats_mut().record_decode_start_at();
         cx.stats_mut().record_read_start_at();
 
@@ -272,9 +273,13 @@ impl<D: ZeroCopyDecoder, R: AsyncRead + AsyncExt + Unpin + Send + Sync + 'static
         // simply call the inner `decode_async`
         let res = self.decoder.decode_async(cx, &mut self.reader).await;
 
-        let end = std::time::Instant::now();
         cx.stats_mut().record_decode_end_at();
-        tracing::trace!("[VOLO] thrift codec decode message cost: {:?}", end - start);
+        if let Some(start) = start {
+            tracing::trace!(
+                "[VOLO] thrift codec decode message cost: {:?}",
+                start.elapsed()
+            );
+        }
 
         res
     }

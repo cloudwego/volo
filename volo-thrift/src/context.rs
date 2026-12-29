@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, Utc};
 use paste::paste;
 use pilota::thrift::TMessageIdentifier;
 use volo::{
@@ -17,23 +17,43 @@ macro_rules! stat_impl {
             /// This is unstable now and may be changed in the future.
             #[inline]
             pub fn $t(&self) -> Option<DateTime<Local>> {
-                self.$t
+                self.$t.map(|t| t.0.with_timezone(&Local))
             }
 
             /// This is unstable now and may be changed in the future.
             #[doc(hidden)]
             #[inline]
             pub fn [<set_$t>](&mut self, t: DateTime<Local>) {
-                self.$t = Some(t)
+                self.$t = Some(Timestamp(t.to_utc()))
             }
 
             /// This is unstable now and may be changed in the future.
             #[inline]
             pub fn [<record_ $t>](&mut self) {
-                self.$t = Some(Local::now())
+                self.$t = Some(Timestamp::now())
             }
         }
     };
+}
+
+/// A point in time recorded in the stats.
+///
+/// Several of these are taken for every RPC, but most of them are never read. Looking up the local
+/// offset costs more than reading the clock, so it is only done when the value is read.
+#[derive(Clone, Copy)]
+struct Timestamp(DateTime<Utc>);
+
+impl Timestamp {
+    #[inline]
+    fn now() -> Self {
+        Self(Utc::now())
+    }
+}
+
+impl std::fmt::Debug for Timestamp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.with_timezone(&Local).fmt(f)
+    }
 }
 
 #[derive(Default, Clone, Debug, Copy)]
@@ -62,15 +82,15 @@ impl ServerTransportInfo {
 #[derive(Debug, Default, Clone)]
 pub struct CommonStats {
     // if there's a length-prefixed transport, we can get the read time
-    read_start_at: Option<DateTime<Local>>,
-    read_end_at: Option<DateTime<Local>>,
+    read_start_at: Option<Timestamp>,
+    read_end_at: Option<Timestamp>,
 
-    decode_start_at: Option<DateTime<Local>>,
-    decode_end_at: Option<DateTime<Local>>,
-    encode_start_at: Option<DateTime<Local>>,
-    encode_end_at: Option<DateTime<Local>>,
-    write_start_at: Option<DateTime<Local>>,
-    write_end_at: Option<DateTime<Local>>,
+    decode_start_at: Option<Timestamp>,
+    decode_end_at: Option<Timestamp>,
+    encode_start_at: Option<Timestamp>,
+    encode_end_at: Option<Timestamp>,
+    write_start_at: Option<Timestamp>,
+    write_end_at: Option<Timestamp>,
 
     // size
     read_size: Option<usize>, /* only applicable to length-prefixed transport such as TTHeader
@@ -132,8 +152,8 @@ impl CommonStats {
 /// This is unstable now and may be changed in the future.
 #[derive(Debug, Default, Clone)]
 pub struct ServerStats {
-    process_start_at: Option<DateTime<Local>>,
-    process_end_at: Option<DateTime<Local>>,
+    process_start_at: Option<Timestamp>,
+    process_end_at: Option<Timestamp>,
 }
 
 impl ServerStats {
@@ -150,8 +170,8 @@ impl ServerStats {
 /// This is unstable now and may be changed in the future.
 #[derive(Debug, Default, Clone)]
 pub struct ClientStats {
-    make_transport_start_at: Option<DateTime<Local>>,
-    make_transport_end_at: Option<DateTime<Local>>,
+    make_transport_start_at: Option<Timestamp>,
+    make_transport_end_at: Option<Timestamp>,
 }
 
 impl ClientStats {
@@ -538,8 +558,28 @@ impl ::volo::client::Apply<ClientContext> for CallOpt {
 
 #[cfg(test)]
 mod tests {
-    use super::{Role, RpcInfo};
+    use chrono::Local;
+
+    use super::{CommonStats, Role, RpcInfo};
     use crate::context::ClientContext;
+
+    #[test]
+    fn test_stats_time() {
+        let mut stats = CommonStats::default();
+        assert_eq!(stats.read_start_at(), None);
+
+        let before = Local::now();
+        stats.record_read_start_at();
+        let after = Local::now();
+        let recorded = stats.read_start_at().unwrap();
+        assert!(before <= recorded && recorded <= after);
+        assert_eq!(recorded.offset(), after.offset());
+
+        stats.set_read_end_at(before);
+        assert_eq!(stats.read_end_at(), Some(before));
+        // The recorded times are part of the context in error logs.
+        assert!(format!("{stats:?}").contains(&format!("read_end_at: Some({before:?})")));
+    }
 
     #[test]
     fn test_rpcinfo() {
