@@ -26,7 +26,7 @@ use motore::{
 };
 use parking_lot::RwLock;
 use scopeguard::defer;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, futures::OwnedNotified};
 use tracing::Instrument;
 #[cfg(feature = "__tls")]
 use volo::net::{conn::ConnStream, tls::ServerTlsConfig};
@@ -42,6 +42,11 @@ use crate::{
     request::Request,
     response::Response,
 };
+
+#[cfg(feature = "http1")]
+mod disconnect;
+#[cfg(feature = "http1")]
+pub use disconnect::{DisconnectRegistration, Http1Disconnect};
 
 pub mod extract;
 mod handler;
@@ -102,6 +107,8 @@ pub struct Server<S, L = Identity, SP = DefaultProvider> {
     config: Config,
     shutdown_hooks: Vec<Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>>,
     span_provider: SP,
+    #[cfg(feature = "http1")]
+    disconnect_notifications: bool,
     #[cfg(feature = "__tls")]
     tls_config: Option<ServerTlsConfig>,
 }
@@ -116,6 +123,8 @@ impl<S> Server<S, Identity, DefaultProvider> {
             config: Config::default(),
             shutdown_hooks: Vec::new(),
             span_provider: DefaultProvider,
+            #[cfg(feature = "http1")]
+            disconnect_notifications: false,
             #[cfg(feature = "__tls")]
             tls_config: None,
         }
@@ -165,6 +174,8 @@ impl<S, L, SP> Server<S, L, SP> {
             config: self.config,
             shutdown_hooks: self.shutdown_hooks,
             span_provider: self.span_provider,
+            #[cfg(feature = "http1")]
+            disconnect_notifications: self.disconnect_notifications,
             #[cfg(feature = "__tls")]
             tls_config: self.tls_config,
         }
@@ -189,6 +200,8 @@ impl<S, L, SP> Server<S, L, SP> {
             config: self.config,
             shutdown_hooks: self.shutdown_hooks,
             span_provider: self.span_provider,
+            #[cfg(feature = "http1")]
+            disconnect_notifications: self.disconnect_notifications,
             #[cfg(feature = "__tls")]
             tls_config: self.tls_config,
         }
@@ -208,6 +221,8 @@ impl<S, L, SP> Server<S, L, SP> {
             config: self.config,
             shutdown_hooks: self.shutdown_hooks,
             span_provider,
+            #[cfg(feature = "http1")]
+            disconnect_notifications: self.disconnect_notifications,
             #[cfg(feature = "__tls")]
             tls_config: self.tls_config,
         }
@@ -253,6 +268,7 @@ impl<S, L, SP> Server<S, L, SP> {
     pub fn http1_config(&mut self) -> self::protocol::Http1Config<'_> {
         self::protocol::Http1Config {
             inner: self.server.http1(),
+            disconnect_notifications: &mut self.disconnect_notifications,
         }
     }
 
@@ -274,6 +290,8 @@ impl<S, L, SP> Server<S, L, SP> {
             config: self.config,
             shutdown_hooks: self.shutdown_hooks,
             span_provider: self.span_provider,
+            #[cfg(feature = "http1")]
+            disconnect_notifications: self.disconnect_notifications,
             #[cfg(feature = "__tls")]
             tls_config: self.tls_config,
         }
@@ -289,6 +307,8 @@ impl<S, L, SP> Server<S, L, SP> {
             config: self.config,
             shutdown_hooks: self.shutdown_hooks,
             span_provider: self.span_provider,
+            #[cfg(feature = "http1")]
+            disconnect_notifications: self.disconnect_notifications,
             #[cfg(feature = "__tls")]
             tls_config: self.tls_config,
         }
@@ -327,6 +347,8 @@ impl<S, L, SP> Server<S, L, SP> {
             conn_cnt.clone(),
             exit_notify.clone(),
             self.span_provider,
+            #[cfg(feature = "http1")]
+            self.disconnect_notifications,
             #[cfg(feature = "__tls")]
             self.tls_config,
         ));
@@ -402,6 +424,7 @@ async fn serve<I, S, SP>(
     conn_cnt: Arc<AtomicUsize>,
     exit_notify: Arc<Notify>,
     span_provider: SP,
+    #[cfg(feature = "http1")] disconnect_notifications: bool,
     #[cfg(feature = "__tls")] tls_config: Option<ServerTlsConfig>,
 ) where
     I: Incoming,
@@ -411,6 +434,9 @@ async fn serve<I, S, SP>(
     SP: SpanProvider + Clone + Send + Sync + Unpin + 'static,
 {
     loop {
+        // notify_waiters covers futures created before the broadcast, even if
+        // the connection task has not yet been polled.
+        let notified = exit_notify.clone().notified_owned();
         if *exit_flag.read() {
             break;
         }
@@ -448,7 +474,11 @@ async fn serve<I, S, SP>(
             }
         };
 
+        #[cfg(feature = "http1")]
+        let disconnect = disconnect_notifications.then(disconnect::Connection::default);
         let hyper_service = HyperService {
+            #[cfg(feature = "http1")]
+            disconnect: disconnect.clone(),
             inner: service.clone(),
             peer,
             config: config.clone(),
@@ -459,8 +489,10 @@ async fn serve<I, S, SP>(
             server.clone(),
             conn,
             hyper_service,
+            #[cfg(feature = "http1")]
+            disconnect,
             conn_cnt.clone(),
-            exit_notify.clone(),
+            notified,
         ));
     }
 }
@@ -469,8 +501,9 @@ async fn serve_conn<S>(
     server: Arc<auto::Builder<TokioExecutor>>,
     conn: Conn,
     service: S,
+    #[cfg(feature = "http1")] disconnect: Option<disconnect::Connection>,
     conn_cnt: Arc<AtomicUsize>,
-    exit_notify: Arc<Notify>,
+    notified: OwnedNotified,
 ) where
     S: hyper::service::Service<HyperRequest, Response = Response> + Unpin,
     S::Future: Send + 'static,
@@ -481,8 +514,15 @@ async fn serve_conn<S>(
         conn_cnt.fetch_sub(1, Ordering::Relaxed);
     }
 
-    let notified = exit_notify.notified();
     tokio::pin!(notified);
+
+    #[cfg(all(feature = "http1", feature = "rustls"))]
+    let rustls = matches!(
+        &conn.stream,
+        ConnStream::Tls(volo::net::tls::TlsStream::Rustls(_))
+    );
+    #[cfg(all(feature = "http1", not(feature = "rustls")))]
+    let rustls = false;
 
     let http_conn = server.serve_connection_with_upgrades(TokioIo::new(conn), service);
     futures::pin_mut!(http_conn);
@@ -500,6 +540,14 @@ async fn serve_conn<S>(
         }
         result = http_conn.as_mut() => {
             if let Err(err) = result {
+                #[cfg(feature = "http1")]
+                if let Some(connection) = disconnect {
+                    // A concurrent local shutdown takes precedence over a peer error.
+                    use futures::FutureExt;
+                    if notified.as_mut().now_or_never().is_none() {
+                        connection.failed(err.as_ref(), rustls);
+                    }
+                }
                 tracing::debug!("[Volo-HTTP] connection error: {:?}", err);
             }
         },
@@ -508,6 +556,8 @@ async fn serve_conn<S>(
 
 #[derive(Clone)]
 struct HyperService<S, SP> {
+    #[cfg(feature = "http1")]
+    disconnect: Option<disconnect::Connection>,
     inner: S,
     peer: Address,
     config: Config,
@@ -534,12 +584,20 @@ where
                 let mut cx = ServerContext::new(service.peer);
                 cx.rpc_info_mut().set_config(service.config);
                 let span = service.span_provider.on_serve(&cx);
+                #[cfg(feature = "http1")]
+                let (req, pending) = disconnect::prepare(service.disconnect.as_ref(), req);
+                #[cfg(not(feature = "http1"))]
+                let req = req.map(Body::from_incoming);
                 let resp: http::Response<Body> = service
                     .inner
-                    .call(&mut cx, req.map(Body::from_incoming))
+                    .call(&mut cx, req)
                     .instrument(span)
                     .await
                     .into_response();
+                #[cfg(feature = "http1")]
+                if let Some(pending) = pending {
+                    pending.finish();
+                }
                 service.span_provider.leave_serve(&cx);
                 Ok(resp)
             }),
