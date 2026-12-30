@@ -14,11 +14,29 @@ use hyper_util::rt::TokioExecutor;
 /// [`Server::http1_config`]: crate::server::Server::http1_config
 #[cfg(feature = "http1")]
 pub struct Http1Config<'a> {
+    pub(super) disconnect_notifications: &'a mut bool,
     pub(super) inner: hyper_util::server::conn::auto::Http1Builder<'a, TokioExecutor>,
 }
 
 #[cfg(feature = "http1")]
 impl Http1Config<'_> {
+    /// Attach an [`Http1Disconnect`](super::Http1Disconnect) extension to eligible
+    /// HTTP/1 requests. Disabled by default. Enable before running the server.
+    ///
+    /// This keeps one callback slot per connection. It does not change half-close
+    /// handling, request timeouts, or how the service is cancelled.
+    ///
+    /// ```
+    /// use volo_http::server::{Router, Server};
+    ///
+    /// let mut server = Server::new(Router::<volo_http::body::Body>::new());
+    /// server.http1_config().set_disconnect_notifications(true);
+    /// ```
+    pub fn set_disconnect_notifications(&mut self, enabled: bool) -> &mut Self {
+        *self.disconnect_notifications = enabled;
+        self
+    }
+
     /// Set whether the `date` header should be included in HTTP responses.
     ///
     /// Note that including the `date` header is recommended by RFC 7231.
